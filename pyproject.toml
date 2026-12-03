@@ -1,0 +1,20 @@
+[project]
+name = "musiccraft"
+version = "0.1.0"
+description = "CPU-only text to multi-track MIDI workbench"
+readme = "README.md"
+authors = [
+    { name = "qingmao", email = "qingmao@chipltech.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.28,<1",
+    "mido>=1.3.3",
+]
+
+[project.scripts]
+musiccraft = "musiccraft.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

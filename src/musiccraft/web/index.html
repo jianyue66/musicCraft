@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>musicCraft</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">♪</span><span class="brand-name">musicCraft</span><button id="collapse-sidebar" class="icon-button" title="收起侧栏">‹</button></div>
+      <button id="new-project" class="new-project">＋ 新建项目</button>
+      <button id="remote-model-settings" class="settings-link" type="button" aria-label="远程模型" aria-controls="tab-settings" aria-expanded="false" title="远程模型"><span aria-hidden="true">⚙</span> <span class="settings-link-label">远程模型</span></button>
+      <div class="side-label">我的项目</div><nav id="project-list" class="project-list"></nav>
+       <div class="sidebar-foot"><span class="status-dot"></span> 远程模型 <small id="remote-connection-status">未配置</small></div>
+    </aside>
+    <main class="workspace">
+      <header class="topbar"><button id="expand-sidebar" class="icon-button" title="展开侧栏">☰</button><div class="breadcrumb"><span>项目</span><b>/</b><strong id="project-title">选择一个项目</strong></div><div class="top-actions"><span id="status" role="status"></span><button id="save-project" class="secondary" hidden>保存 MIDI 修改</button></div></header>
+      <div class="tabs" role="tablist"><button class="tab active" data-tab="editor" role="tab">MIDI 编辑器</button><button class="tab" data-tab="details" role="tab">项目详情</button><button class="tab" data-tab="history" role="tab">版本历史</button></div>
+       <section class="tab-panel active" id="tab-editor" role="tabpanel">
+           <div class="editor-toolbar"><div><div class="eyebrow">MIDI 编辑器</div><strong>钢琴卷帘窗</strong></div><button id="play" class="primary" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>▶ 试听</button><button id="stop" class="secondary" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>■ 停止</button><a id="download" class="secondary" download="musiccraft.mid">下载 MIDI</a><span id="playback-status"></span></div>
+         <div class="editor-workspace">
+           <aside class="track-list"><div class="track-list-title">轨道</div><div id="track-list"></div></aside>
+             <div class="editor-center">
+               <div class="track-controls">
+                 <label>当前轨道音色 <select id="track-instrument" disabled></select></label>
+                 <form id="add-track-form">
+                   <label>新轨道乐器 <select id="new-track-instrument" disabled></select></label>
+                   <button id="add-track" class="secondary" type="submit" disabled>＋ 新增轨道</button>
+                 </form>
+               </div>
+               <div class="editor-layout" id="piano-roll-wrap" aria-label="钢琴卷帘窗">
+                <div class="piano-content">
+                   <div class="piano-ruler-row">
+                     <div class="piano-corner" aria-hidden="true"><span>时间</span><span>琴键</span></div>
+                     <div class="bar-ruler" id="bar-ruler" role="slider" aria-label="播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true" title="点击或拖动定位试听起点">
+                       <div class="timeline-strip" aria-hidden="true"></div>
+                       <div class="bar-marks" id="bar-marks" aria-hidden="true"></div>
+                       <div class="playhead playhead-marker" aria-hidden="true"></div>
+                     </div>
+                   </div>
+                   <div class="piano-note-row"><div class="piano-labels" id="piano-labels"></div><div class="piano-roll" id="piano-roll"><div class="grid-lines" id="grid-lines"></div><div id="notes-layer"></div><div class="playhead playhead-line" aria-hidden="true"></div></div></div>
+                </div>
+              </div>
+               <div class="note-inspector" id="note-inspector"><strong>未选中音符</strong><span>双击空白处添加音符，拖动时吸附八分音符网格。</span></div>
+              <div class="note-properties" id="note-properties">
+                <div class="properties-heading"><strong>音符属性</strong><span>开始时间和时长可精确到 tick。</span></div>
+                <div class="property-fields">
+                  <label>音高 <input data-note-field="pitch" type="number" min="0" max="127" disabled></label>
+                  <label>开始时间 <input data-note-field="tick" type="number" min="0" step="1" disabled></label>
+                  <label>时长 <input data-note-field="duration" type="number" min="1" step="1" disabled></label>
+                  <label>力度 <input data-note-field="velocity" type="number" min="1" max="127" disabled></label>
+                </div>
+              </div>
+              <div class="music-properties" id="music-properties">
+                <div class="properties-heading"><strong>音乐属性</strong><span>试听即时生效，保存后生成新版本。</span></div>
+                <div class="property-fields music-property-fields">
+                  <label>速度（BPM） <input id="music-tempo" type="number" min="40" max="220" step="1" disabled></label>
+                  <label>拍号 <select id="music-meter" disabled><option>3/4</option><option>4/4</option><option>6/8</option></select></label>
+                  <label>小节数 <input id="music-bars" type="number" min="1" max="32" step="1" disabled></label>
+                </div>
+                <p id="music-status" role="status" hidden></p>
+              </div>
+            </div>
+            <aside class="ai-dock" aria-labelledby="assistant-title">
+              <header class="ai-header"><span class="ai-spark" aria-hidden="true">✦</span><div><h2 id="assistant-title">AI 音乐助手</h2><p>围绕当前项目继续创作</p></div></header>
+              <div class="session-bar">
+                <label for="chat-session">会话</label>
+                <select id="chat-session" disabled></select>
+                <button id="new-session" class="secondary" type="button" disabled>新建</button>
+                <button id="rename-session" class="secondary" type="button" disabled>重命名</button>
+              </div>
+              <div id="messages" class="messages" role="log" aria-label="创作对话"><p class="empty">描述一段音乐，或告诉助手要怎么修改当前版本。</p></div>
+              <form id="composer">
+                <label for="prompt">创作指令</label>
+                <textarea id="prompt" maxlength="1000" placeholder="例如：把第二小节的旋律升高一个八度" aria-describedby="chat-keyboard-hint" required></textarea>
+                <small id="chat-keyboard-hint" class="field-hint">Enter 发送 · Shift + Enter 换行</small>
+                <div class="composer-actions"><span id="chat-status" role="status"></span><button id="generate" type="submit" disabled>发送 <span aria-hidden="true">↑</span></button></div>
+              </form>
+            </aside>
+         </div>
+       </section>
+        <section class="tab-panel" id="tab-settings" aria-labelledby="settings-title" hidden>
+          <div class="detail-card settings-card">
+            <div class="eyebrow">连接设置</div><h1 id="settings-title">远程模型</h1>
+            <p class="settings-intro">配置用于生成和修改 MIDI 的远程聊天模型。密钥只保存在本机服务端，不会显示在页面上。</p>
+            <form id="remote-model-form" class="settings-form">
+              <label>API 格式
+                <select id="remote-provider"><option value="deepseek">DeepSeek</option><option value="glm">GLM</option><option value="openai">OpenAI</option></select>
+              </label>
+              <label>Base URL <input id="remote-base-url" type="url" required placeholder="https://api.example.com/v1"></label>
+              <label>模型 ID <input id="remote-model" required></label>
+              <label>API Key <input id="remote-api-key" type="password" autocomplete="new-password" aria-describedby="remote-key-status"><small id="remote-key-status" class="field-hint"></small></label>
+              <label>请求超时（秒） <input id="remote-timeout" type="number" step="any" value="20" required></label>
+              <label>最大输出 Token 数
+                <input id="remote-max-tokens" type="number" min="256" max="131072" step="1" value="8192" required>
+                <small class="field-hint">限制模型单次生成的最大输出长度。</small>
+              </label>
+              <label>上下文长度限制（字符）
+                <input id="remote-context-limit" type="number" min="4096" max="2000000" step="1" value="128000" required>
+                <small class="field-hint">限制发给模型的指令、乐谱和对话总长度。超出时优先保留最近的完整对话。</small>
+              </label>
+              <div class="settings-actions"><button id="save-remote-model" type="submit" class="primary" disabled>保存配置</button><span id="settings-status" role="status"></span></div>
+            </form>
+          </div>
+        </section>
+        <section class="tab-panel" id="tab-details" role="tabpanel" hidden><div class="detail-card"><div class="section-heading"><div><div class="eyebrow">项目详情</div><h1>项目详情</h1></div><button id="edit-details" class="secondary">编辑</button></div><form id="details-form" hidden><label>项目名称<input id="detail-title" maxlength="100"></label><button type="submit" class="primary">保存项目</button></form><dl class="project-meta"><dt>项目名称</dt><dd id="detail-title-value">—</dd><dt>创建时间</dt><dd id="detail-created">—</dd><dt>最近更新</dt><dd id="detail-updated">—</dd><dt>版本数量</dt><dd id="detail-versions">0</dd></dl></div></section>
+       <section class="tab-panel" id="tab-history" role="tabpanel" hidden><div class="detail-card"><div class="eyebrow">版本历史</div><h1>版本历史</h1><div id="versions"></div></div></section>
+    </main>
+  </div>
+</body></html>
