@@ -13,7 +13,10 @@ const instruments = {
   pad: { name: "合成器 Pad", wave: "triangle", harmonics: [1, .37, .1, .12], attack: .22, cutoff: 1500 },
 };
 const instrumentByTrack = (track) => track?.instrument ?? track?.role ?? "piano";
+const isVocalTrack = (track) => instrumentByTrack(track) === "vocal";
 const getSelectedTrack = () => current?.score.tracks.find((track) => track.role === current.trackRole);
+const maxPitchedTracks = 15;
+let voiceBanks = [];
 const pixelsPerQuarter = 60;
 let projectId;
 let current;
@@ -26,6 +29,12 @@ let conversationLoad = 0;
 let sessions = [];
 let sessionId;
 let conversationReady = false;
+let deletingProject = false;
+let savingScore = false;
+let timelineMode = "point";
+let selectedRange;
+let rangeAnchor;
+let rangeCursor;
 const selectedSessions = new Map();
 const drafts = new Map();
 const pendingProjects = new Set();
@@ -39,8 +48,17 @@ let remoteSettingsRequest;
 
 async function request(path, options = {}) {
   const response = await fetch(path, options);
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || "请求失败。");
+  let body;
+  try {
+    body = await response.json();
+  } catch (error) {
+    if (options.method === "DELETE" && response.status === 501) {
+      throw new Error("当前服务不支持删除项目，请重启 musicCraft 服务后刷新页面。");
+    }
+    if (response.ok) throw error;
+    throw new Error(`请求失败（HTTP ${response.status}）。`);
+  }
+  if (!response.ok) throw new Error(body?.error || `请求失败（HTTP ${response.status}）。`);
   return body;
 }
 function post(path, body) { return request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
@@ -55,11 +73,13 @@ function midiFilename(version) {
   return `${title}-版本${version}.mid`;
 }
 
-async function loadProjects(selected) {
+async function loadProjects(selected, options) {
   const { projects } = await request("/api/projects");
   const list = byId("project-list");
   list.replaceChildren(...projects.map((item) => {
-    const button = document.createElement("button"); button.className = `project-item ${item.id === selected ? "active" : ""}`;
+    const button = document.createElement("button");
+    button.className = "project-item";
+    button.dataset.projectId = item.id;
     button.textContent = item.title; button.title = item.title;
     button.onclick = () => {
       selectTab("editor");
@@ -67,32 +87,53 @@ async function loadProjects(selected) {
     };
     return button;
   }));
-  if (projects.length) {
-    await openProject(selected || projects[0].id);
-  } else {
-    renderConversation([], "请先在左侧新建一个 MIDI 项目。");
-  }
+  const next = projects.find((item) => item.id === (selected ?? projectId)) ?? projects[0];
+  await openProject(next?.id, options);
 }
 async function createProject() {
   const title = window.prompt("项目名称", "我的 MIDI 项目");
   if (title === null) return;
-  const result = await post("/api/projects", { title }); await loadProjects(result.project.id);
+  selectTab("editor");
+  const result = await post("/api/projects", { title });
+  await loadProjects(result.project.id);
+}
+async function importMidi(file) {
+  const title = file.name.replace(/\.midi?$/i, "").trim().slice(0, 100);
+  const params = new URLSearchParams({ title });
+  const { project: imported } = await request(`/api/projects/import-midi?${params}`, {
+    method: "POST", headers: { "Content-Type": "audio/midi" }, body: file,
+  });
+  await loadProjects(imported.id);
+  if (projectId === imported.id) {
+    selectTab("editor");
+    byId("status").textContent = "已导入 MIDI · 版本 1";
+  }
 }
 async function openProject(id, { preserveDraft = false } = {}) {
   const load = ++projectLoad;
   const sameProject = projectId === id;
-  if (!sameProject) {
+  byId("project-list").querySelectorAll(".project-item").forEach((button) => {
+    button.classList.toggle("active", button.dataset.projectId === id);
+  });
+  if (!sameProject || !id) {
     projectId = id;
+    project = undefined;
     sessionId = undefined;
     sessions = [];
     conversationReady = false;
     ++conversationLoad;
     byId("prompt").value = "";
     byId("chat-status").textContent = "";
+    byId("status").textContent = "";
+    byId("project-title").textContent = id ? "正在读取项目…" : "选择一个项目";
+    byId("versions").replaceChildren();
+    byId("details-form").hidden = true;
+    renderDetails();
     renderSessions();
-    renderConversation([], "正在读取项目…");
+    renderConversation([], id ? "正在读取项目…" : "请先在左侧新建项目或导入 MIDI。");
     clearEditor();
   }
+  if (!id) return;
   const detail = await request(`/api/projects/${encodeURIComponent(id)}`);
   if (load !== projectLoad) return;
   if (!Array.isArray(detail.sessions)) {
@@ -110,7 +151,7 @@ async function openProject(id, { preserveDraft = false } = {}) {
     else clearEditor();
   }
   renderDetails(detail);
-  if (byId("tab-settings").hidden) selectTab("editor");
+  if (!byId("project-tabs").hidden) selectTab("editor");
   if (sessionId) await openSession(sessionId);
 }
 
@@ -224,21 +265,28 @@ function versionRow(version) {
   const item = document.createElement("div"); item.className = "version";
   const title = document.createElement("div"); title.className = "version-request"; title.textContent = `版本 ${version.version_no} · ${version.request}`;
   const view = document.createElement("button"); view.className = "secondary"; view.textContent = "打开"; view.onclick = () => { selectTab("editor"); showVersion(version); };
-  const download = document.createElement("a"); download.className = "secondary"; download.textContent = "下载"; download.href = `/api/projects/${projectId}/versions/${version.version_no}/midi`; download.download = midiFilename(version.version_no);
-  item.append(title, view, download); return item;
+  item.append(title, view); return item;
 }
 function renderDetails(detail) {
-  byId("detail-title-value").textContent = detail.project.title; byId("detail-created").textContent = new Date(detail.project.created_at).toLocaleString(); byId("detail-updated").textContent = new Date(detail.project.updated_at).toLocaleString(); byId("detail-versions").textContent = detail.versions.length;
-  byId("detail-title").value = detail.project.title;
+  byId("detail-title-value").textContent = detail?.project.title ?? "—";
+  byId("detail-created").textContent = detail ? new Date(detail.project.created_at).toLocaleString() : "—";
+  byId("detail-updated").textContent = detail ? new Date(detail.project.updated_at).toLocaleString() : "—";
+  byId("detail-versions").textContent = detail?.versions.length ?? 0;
+  byId("detail-title").value = detail?.project.title ?? "";
+  byId("edit-details").disabled = !detail;
+  byId("delete-project").disabled = !detail || deletingProject;
 }
 function clearEditor() {
   current = null;
+  clearTrackDrag();
   stopPlayback();
   resetTimeline();
   for (const id of ["track-list", "notes-layer", "piano-labels", "bar-marks", "grid-lines"]) byId(id).replaceChildren();
   byId("download").removeAttribute("href");
+  byId("download").setAttribute("aria-disabled", "true");
   resetNoteSelection();
-  byId("save-project").hidden = true;
+  updateSaveButton();
+  if (project) renderTrackPlaceholder("点击上方「新增」开始编辑。");
   renderMusicProperties();
   renderTrackControls();
 }
@@ -247,21 +295,120 @@ function showVersion(version) {
   resetNoteSelection();
   current = { plan: structuredClone(version.plan), score: structuredClone(version.score), version: version.version_no, dirty: false, trackRole: version.score.tracks[0]?.role };
   resetTimeline();
-  byId("download").href = `/api/projects/${projectId}/versions/${version.version_no}/midi`; byId("download").download = midiFilename(version.version_no); renderScore();
+  const download = byId("download");
+  download.href = `/api/projects/${projectId}/versions/${version.version_no}/midi`;
+  download.download = midiFilename(version.version_no);
+  download.removeAttribute("aria-disabled");
+  renderScore();
   revealTrack();
 }
 function renderScore() {
   if (!current) return;
-  current.trackRole = current.trackRole || current.score.tracks[0]?.role;
-  byId("track-list").replaceChildren(...current.score.tracks.map((track) => {
+  if (!getSelectedTrack()) current.trackRole = current.score.tracks[0]?.role;
+  renderTrackCards();
+  renderPianoFor(current.plan);
+  renderNotes();
+  updateSaveButton();
+  byId("status").textContent = current.dirty ? "有未保存的手动修改" : `版本 ${current.version}`;
+  renderMusicProperties();
+  renderTrackControls();
+}
+
+const trackList = byId("track-list");
+let trackDrag;
+
+function moveTrack(track, index) {
+  const tracks = current.score.tracks;
+  const from = tracks.indexOf(track);
+  if (from < 0 || index < 0 || index >= tracks.length || index === from) return;
+  tracks.splice(from, 1);
+  tracks.splice(index, 0, track);
+  current.plan.tracks = tracks.map((item) => item.role);
+  markScoreDirty();
+  renderTrackCards();
+  return trackList.children[index];
+}
+
+function clearTrackDrag() {
+  const drag = trackDrag;
+  trackDrag = undefined;
+  if (!drag) return;
+  drag.source.classList.remove("dragging");
+  drag.target?.removeAttribute("data-drop-side");
+  if (drag.source.hasPointerCapture(drag.pointerId)) drag.source.releasePointerCapture(drag.pointerId);
+}
+
+function trackDropPlacement(event) {
+  const card = document.elementFromPoint(event.clientX, event.clientY)?.closest(".track-card");
+  if (card?.parentElement !== trackList) return;
+  const index = Array.from(trackList.children).indexOf(card);
+  const bounds = card.getBoundingClientRect();
+  const horizontal = getComputedStyle(trackList).flexDirection === "row";
+  const after = horizontal ? event.clientX >= bounds.left + bounds.width / 2
+    : event.clientY >= bounds.top + bounds.height / 2;
+  const slot = index + Number(after);
+  return { card, after, index: slot - Number(trackDrag.index < slot) };
+}
+
+document.addEventListener("pointermove", (event) => {
+  const drag = trackDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  if (!drag.active) {
+    if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+    drag.active = true;
+    drag.source.setPointerCapture(event.pointerId);
+    drag.source.classList.add("dragging");
+  }
+  const placement = trackDropPlacement(event);
+  drag.target?.removeAttribute("data-drop-side");
+  drag.target = placement?.card;
+  if (placement && placement.index !== drag.index) {
+    drag.target.dataset.dropSide = placement.after ? "after" : "before";
+  }
+});
+document.addEventListener("pointerup", (event) => {
+  const drag = trackDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  const placement = drag.active ? trackDropPlacement(event) : undefined;
+  if (drag.active) drag.source.dataset.suppressClick = "true";
+  clearTrackDrag();
+  if (placement) moveTrack(drag.track, placement.index);
+});
+document.addEventListener("pointercancel", (event) => {
+  if (trackDrag?.pointerId === event.pointerId) clearTrackDrag();
+});
+window.addEventListener("blur", clearTrackDrag);
+
+function renderTrackCards() {
+  clearTrackDrag();
+  const tracks = current.score.tracks;
+  const drumTrack = tracks.find((track) => instrumentByTrack(track) === "drums");
+  const pitchedCount = tracks.length - Number(!!drumTrack);
+  const cards = tracks.map((track, index) => {
+    const card = document.createElement("div");
+    const active = track.role === current.trackRole;
+    card.className = active ? "track-card active" : "track-card";
     const button = document.createElement("button");
-    button.className = `track-button ${track.role === current.trackRole ? "active" : ""}`;
+    button.type = "button";
+    button.className = "track-button";
+    button.setAttribute("aria-pressed", String(active));
+    button.title = track.name;
+    if (tracks.length > 1) button.classList.add("track-drag-handle");
+    button.onpointerdown = (event) => {
+      if (!event.isPrimary || event.button !== 0 || tracks.length < 2 || trackDrag) return;
+      trackDrag = { track, index, source: card, pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+    };
+    card.onlostpointercapture = (event) => {
+      if (trackDrag?.source === card && trackDrag.pointerId === event.pointerId) clearTrackDrag();
+    };
+    const instrument = instrumentByTrack(track);
     const swatch = document.createElement("span");
-    swatch.className = `track-swatch ${instrumentByTrack(track)}`;
+    swatch.className = `track-swatch ${instrument}`;
     const name = document.createElement("span");
-    name.textContent = track.instrument ? instruments[track.instrument]?.name ?? track.name : track.name;
+    name.className = "track-name";
+    name.textContent = track.name;
     const count = document.createElement("small");
-    count.textContent = track.notes.length;
+    count.textContent = `${track.notes.length} 音符`;
     button.append(swatch, name, count);
     button.onclick = () => {
       if (current.trackRole === track.role) return;
@@ -269,65 +416,178 @@ function renderScore() {
       resetNoteSelection();
       renderScore();
       revealTrack();
+      byId("track-list").children[index].querySelector(".track-button").focus({ preventScroll: true });
     };
-    return button;
-  }));
-  renderPianoFor(current.plan);
-  renderNotes();
-  byId("save-project").hidden = !current.dirty;
-  byId("status").textContent = current.dirty ? "有未保存的手动修改" : `版本 ${current.version}`;
-  renderMusicProperties();
-  renderTrackControls();
+
+    const nameField = document.createElement("label");
+    nameField.textContent = "名称";
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.maxLength = 100;
+    nameInput.value = track.name;
+    nameInput.onchange = () => {
+      const value = nameInput.value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+      if (value && value !== track.name) {
+        track.name = value;
+        name.textContent = value;
+        button.title = value;
+        markScoreDirty();
+      }
+      nameInput.value = track.name;
+    };
+    nameInput.onkeydown = (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Escape") nameInput.value = track.name;
+      if (["Enter", "Escape"].includes(event.key)) {
+        event.preventDefault();
+        nameInput.blur();
+      }
+    };
+    nameField.append(nameInput);
+
+    const muteButton = document.createElement("button");
+    muteButton.type = "button";
+    muteButton.className = "track-mute";
+    muteButton.textContent = track.muted ? "取消静音" : "静音";
+    muteButton.title = track.muted ? "取消静音" : "试听时静音此轨道";
+    muteButton.setAttribute("aria-pressed", String(!!track.muted));
+    muteButton.onclick = (event) => {
+      event.stopPropagation();
+      track.muted = !track.muted;
+      markScoreDirty();
+      renderScore();
+      trackList.children[index].querySelector(".track-mute").focus({ preventScroll: true });
+    };
+    const toolbar = document.createElement("div");
+    toolbar.className = "track-card-toolbar";
+    toolbar.setAttribute("role", "group");
+    toolbar.setAttribute("aria-label", "音轨卡片工具栏");
+    toolbar.append(muteButton);
+    for (const [offset, label, icon, direction] of [[-1, "上移", "↑", "up"], [1, "下移", "↓", "down"]]) {
+      const moveButton = document.createElement("button");
+      const selector = `.track-move-${direction}`;
+      moveButton.type = "button";
+      moveButton.className = `track-move-${direction}`;
+      moveButton.textContent = icon;
+      moveButton.title = label;
+      moveButton.setAttribute("aria-label", label);
+      moveButton.disabled = index + offset < 0 || index + offset >= tracks.length;
+      moveButton.onclick = () => {
+        const moved = moveTrack(track, index + offset);
+        if (!moved) return;
+        const next = moved.querySelector(selector);
+        (next.disabled ? moved.querySelector(".track-button") : next).focus({ preventScroll: true });
+        moved.scrollIntoView({ block: "nearest", inline: "nearest" });
+      };
+      toolbar.append(moveButton);
+    }
+
+    const instrumentField = document.createElement("label");
+    instrumentField.textContent = "乐器";
+    const select = document.createElement("select");
+    for (const [id, sound] of Object.entries(instruments)) {
+      const option = new Option(sound.name, id);
+      if (id !== instrument) {
+        option.disabled = id === "drums" ? !!drumTrack : instrument === "drums" && pitchedCount >= maxPitchedTracks;
+      }
+      select.add(option);
+    }
+    select.add(new Option("人声", "vocal"));
+    select.value = instrument;
+    select.onchange = () => {
+      stopPlayback();
+      track.instrument = select.value;
+      markScoreDirty();
+      resetNoteSelection();
+      renderScore();
+      byId("track-list").children[index].querySelector("select").focus({ preventScroll: true });
+    };
+    instrumentField.append(select);
+    card.append(button, toolbar, nameField, instrumentField);
+    if (isVocalTrack(track)) card.append(...voiceTrackFields(track));
+    card.addEventListener("pointerdown", () => { delete card.dataset.suppressClick; }, { capture: true });
+    card.onclick = (event) => {
+      if (card.dataset.suppressClick && event.target === card) {
+        delete card.dataset.suppressClick;
+        return;
+      }
+      if (event.target.closest("button, label")) return;
+      button.click();
+    };
+    return card;
+  });
+  trackList.replaceChildren(...cards);
+  if (!cards.length) renderTrackPlaceholder("没有轨道，点击上方「新增」。");
 }
 
 function renderTrackControls() {
-  const track = getSelectedTrack();
-  const select = byId("track-instrument");
-  const choices = Object.keys(instruments);
-  const isPitched = track && track.role !== "drums";
-  const options = (ids) => ids.map((id) => new Option(instruments[id].name, id));
-  select.replaceChildren(...options(isPitched ? choices.filter((id) => id !== "drums") : track ? ["drums"] : []));
-  if (track) select.value = instrumentByTrack(track);
-  select.disabled = !isPitched;
+  const full = current?.score.tracks.length >= maxPitchedTracks + 1;
+  byId("add-track").disabled = !project || full;
+  byId("add-track").title = full ? "最多 15 条旋律轨道和 1 条鼓组轨道" : "新增一条空轨道";
+  byId("remove-track").disabled = !getSelectedTrack();
+  byId("play").disabled = !!playback || !hasPlayableNotes();
+}
 
-  const addSelect = byId("new-track-instrument");
-  const previousChoice = addSelect.value;
-  const available = current ? choices.filter((id) => !current.score.tracks.some((item) => item.role === id)) : [];
-  addSelect.replaceChildren(...options(available));
-  if (available.includes(previousChoice)) addSelect.value = previousChoice;
-  addSelect.disabled = byId("add-track").disabled = !available.length;
+function renderTrackPlaceholder(text) {
+  const hint = document.createElement("p");
+  hint.className = "track-placeholder";
+  hint.textContent = text;
+  byId("track-list").replaceChildren(hint);
+}
+
+function updateSaveButton() {
+  byId("save-project").disabled = !current?.dirty || savingScore || deletingProject;
 }
 
 function markScoreDirty() {
   current.dirty = true;
-  byId("save-project").hidden = false;
+  updateSaveButton();
   byId("status").textContent = "有未保存的手动修改";
 }
 
-byId("track-instrument").onchange = (event) => {
-  const track = getSelectedTrack();
-  if (!track || track.role === "drums") return;
-  const instrument = event.target.value;
-  if (instrument === instrumentByTrack(track)) return;
+function addTrack() {
+  if (byId("add-track").disabled) return;
+  if (!current) {
+    current = {
+      plan: { tempo: 90, key: "C", mode: "major", meter: [4, 4], bars: 8, style: "pop", tracks: [], warnings: [] },
+      score: { ppq: 480, length_ticks: 8 * 4 * 480, tracks: [] },
+    };
+    resetTimeline();
+  }
   stopPlayback();
-  if (instrument === track.role) delete track.instrument;
-  else track.instrument = instrument;
-  markScoreDirty();
-  renderScore();
-  resetNoteSelection();
-};
-
-byId("add-track-form").onsubmit = (event) => {
-  event.preventDefault();
-  const role = byId("new-track-instrument").value;
-  if (!current || !Object.hasOwn(instruments, role) || current.score.tracks.some((track) => track.role === role)) return;
-  stopPlayback();
-  current.score.tracks.push({ role, name: instruments[role].name, notes: [] });
-  if (!current.plan.tracks.includes(role)) current.plan.tracks.push(role);
+  const tracks = current.score.tracks;
+  let number = 1;
+  while (tracks.some((track) => track.role === `track-${number}` || track.name === `轨道 ${number}`)) number++;
+  const role = `track-${number}`;
+  const pitchedCount = tracks.filter((track) => instrumentByTrack(track) !== "drums").length;
+  const instrument = pitchedCount < maxPitchedTracks ? "piano" : "drums";
+  const track = { role, name: `轨道 ${number}`, instrument, muted: false, notes: [] };
+  tracks.unshift(track);
+  current.plan.tracks = tracks.map((track) => track.role);
   current.trackRole = role;
   resetNoteSelection();
   markScoreDirty();
   renderScore();
+  const card = trackList.firstElementChild;
+  card.scrollIntoView({ block: "nearest", inline: "nearest" });
+  card.querySelector("input").focus({ preventScroll: true });
+}
+byId("add-track").onclick = () => addTrack();
+
+byId("remove-track").onclick = () => {
+  const track = getSelectedTrack();
+  if (!track) return;
+  if (track.notes.length && !window.confirm(`删除轨道「${track.name}」及其中的 ${track.notes.length} 个音符？`)) return;
+  stopPlayback();
+  const tracks = current.score.tracks;
+  const index = tracks.indexOf(track);
+  tracks.splice(index, 1);
+  current.plan.tracks = tracks.map((item) => item.role);
+  current.trackRole = (tracks[index] ?? tracks[index - 1])?.role;
+  resetNoteSelection();
+  markScoreDirty();
+  renderScore();
+  revealTrack();
 };
 function renderMusicProperties(error = "") {
   const plan = current?.plan;
@@ -338,6 +598,9 @@ function renderMusicProperties(error = "") {
   }
   byId("music-status").textContent = error;
   byId("music-status").hidden = !error;
+  const warnings = byId("score-warnings");
+  warnings.replaceChildren(...(Array.isArray(plan?.warnings) ? plan.warnings.map(listItem) : []));
+  warnings.hidden = !warnings.childElementCount;
 }
 
 function ticksPerBar(meter, ppq) {
@@ -367,13 +630,12 @@ function updateMusicProperty(field, input) {
       return;
     }
     current.score.length_ticks = length;
+    clearTimelineRange();
   }
   stopPlayback();
   current.plan = plan;
-  current.dirty = true;
   if (field !== "tempo") renderPianoFor(plan);
-  byId("save-project").hidden = false;
-  byId("status").textContent = "有未保存的手动修改";
+  markScoreDirty();
   renderMusicProperties();
 }
 function renderPianoFor(plan) {
@@ -421,11 +683,28 @@ function renderGrid(barTicks, beatTicks) {
     grid.append(line);
   }
 }
-function previewPitch(pitch) {
+async function previewPitch(pitch) {
   const Audio = window.AudioContext || window.webkitAudioContext;
   if (!Audio) return;
   const context = new Audio();
   const instrument = instrumentByTrack(getSelectedTrack());
+  if (instrument === "vocal") {
+    const track = getSelectedTrack();
+    try {
+      await context.resume();
+      const manifest = await voiceManifest(track.voice_bank);
+      const alias = voiceSampleAlias(manifest, "");
+      if (!alias) throw new Error("请先为人声轨选择音源。");
+      const sample = await loadVoiceSample(context, manifest, alias);
+      const source = scheduleVocal(context, context.destination, track, { pitch, velocity: 95 }, sample, context.currentTime + .05, 0, .5);
+      if (!source) throw new Error("此样本的可用区间太短。");
+      source.addEventListener("ended", () => context.close().catch(() => {}), { once: true });
+    } catch (error) {
+      byId("playback-status").textContent = error.message;
+      context.close().catch(() => {});
+    }
+    return;
+  }
   const noise = instrument === "drums" ? drumNoise(context) : null;
   const source = scheduleNote(context, context.destination, instrument, { pitch, velocity: 95 }, context.currentTime + .01, .52, noise);
   source.addEventListener("ended", () => context.close().catch(() => {}), { once: true });
@@ -453,14 +732,36 @@ byId("piano-roll").ondblclick = (event) => {
   inspectNote(track, note, element);
 };
 function renderNotes() {
-  const role = current.trackRole || current.score.tracks[0]?.role; current.trackRole = role; const track = current.score.tracks.find((item) => item.role === role); const layer = byId("notes-layer"); layer.replaceChildren(); if (!track) return;
-  for (const note of track.notes) { const element = document.createElement("div"); element.className = "note"; element.dataset.id = note.id; element.style.left = `${note.tick / current.score.ppq * pixelsPerQuarter}px`; positionPitch(element, note.pitch); element.style.width = `${Math.max(8, note.duration / current.score.ppq * pixelsPerQuarter)}px`; element.title = `${note.id} · 音高 ${note.pitch}`; element.onclick = (event) => { event.stopPropagation(); inspectNote(track, note, element); }; attachNoteDrag(element, track, note); attachResizeHandle(element, track, note, "left"); attachResizeHandle(element, track, note, "right"); layer.append(element); }
+  const track = getSelectedTrack();
+  const layer = byId("notes-layer");
+  layer.replaceChildren();
+  if (!track) return;
+  for (const note of track.notes) {
+    const element = document.createElement("div");
+    element.className = "note";
+    element.dataset.id = note.id;
+    element.style.left = `${note.tick / current.score.ppq * pixelsPerQuarter}px`;
+    positionPitch(element, note.pitch);
+    element.style.width = `${Math.max(8, note.duration / current.score.ppq * pixelsPerQuarter)}px`;
+    element.title = `${note.id} · 音高 ${note.pitch}`;
+    if (isVocalTrack(track)) renderVocalNoteLabel(element, note);
+    element.onclick = (event) => {
+      event.stopPropagation();
+      inspectNote(track, note, element);
+    };
+    attachNoteDrag(element, track, note);
+    attachResizeHandle(element, track, note, "left");
+    attachResizeHandle(element, track, note, "right");
+    layer.append(element);
+  }
 }
 function positionPitch(element, pitch) {
   element.style.top = `calc(${127 - pitch} * var(--pitch-row) + 3px)`;
+  element.classList.toggle("vocal-note-at-top", pitch === 127);
 }
 
 function resetNoteSelection() {
+  clearVocalProperties();
   byId("note-inspector").textContent = "未选中音符 · 双击空白处添加音符，拖动时吸附八分音符网格。";
   for (const input of document.querySelectorAll("[data-note-field]")) {
     input.disabled = true;
@@ -469,6 +770,10 @@ function resetNoteSelection() {
   }
 }
 function setNoteProperties(track, note) {
+  const vocal = isVocalTrack(track);
+  const noteProperties = byId("note-properties");
+  noteProperties.classList.toggle("vocal-note-properties", vocal);
+  showVocalProperties(track, note);
   document.querySelectorAll("[data-note-field]").forEach((input) => {
     input.disabled = false;
     input.value = note[input.dataset.noteField];
@@ -546,8 +851,7 @@ function startNoteGesture(event, element, track, note, side) {
     positionPitch(element, note.pitch);
     syncNoteProperties(note);
     if (note.tick !== tick || note.pitch !== pitch || note.duration !== duration) {
-      current.dirty = true;
-      byId("save-project").hidden = false;
+      markScoreDirty();
       byId("status").textContent = "有未保存的手动修改";
     }
   };
@@ -562,15 +866,95 @@ function inspectNote(track, note, element) {
   const remove = document.createElement("button"); remove.className = "secondary"; remove.textContent = "删除"; remove.onclick = () => { track.notes = track.notes.filter((item) => item !== note); current.dirty = true; resetNoteSelection(); renderScore(); inspector.textContent = "音符已删除，保存后生效"; }; inspector.append(label, remove);
 }
 function selectTab(name) {
+  const utilityPages = { settings: "remote-model-settings", voices: "voice-library-settings", rhyme: "rhyme-settings" };
+  const pageButton = utilityPages[name] ? byId(utilityPages[name]) : null;
+  byId("project-breadcrumb").hidden = !!pageButton;
+  byId("page-breadcrumb").hidden = !pageButton;
+  byId("page-title").textContent = pageButton?.getAttribute("aria-label") ?? "";
+  byId("project-tabs").hidden = !!pageButton;
+  byId("status").hidden = !!pageButton;
   document.querySelectorAll(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
   document.querySelectorAll(".tab-panel").forEach((panel) => { panel.hidden = panel.id !== `tab-${name}`; });
-  byId("remote-model-settings").setAttribute("aria-expanded", String(name === "settings"));
+  for (const id of Object.values(utilityPages)) {
+    byId(id).setAttribute("aria-expanded", String(byId(id) === pageButton));
+  }
 }
 
 byId("collapse-sidebar").onclick = () => byId("app-shell").classList.add("collapsed"); byId("expand-sidebar").onclick = () => byId("app-shell").classList.remove("collapsed"); byId("new-project").onclick = () => createProject().catch((error) => byId("status").textContent = error.message);
+byId("import-midi").onclick = () => byId("midi-file").click();
+byId("midi-file").onchange = async (event) => {
+  const input = event.target;
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  if (current?.dirty && !window.confirm("当前乐谱有未保存的修改。继续导入并切换到新项目？")) return;
+  selectTab("editor");
+  const button = byId("import-midi");
+  const status = byId("status");
+  button.disabled = true;
+  status.textContent = "正在导入 MIDI…";
+  try {
+    if (file.size > 1_048_576) throw new Error("MIDI 文件不能超过 1 MiB。");
+    await importMidi(file);
+  } catch (error) {
+    status.textContent = `导入失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+};
 document.querySelectorAll(".tab").forEach((tab) => tab.onclick = () => selectTab(tab.dataset.tab));
 byId("edit-details").onclick = () => { byId("details-form").hidden = !byId("details-form").hidden; };
-byId("details-form").onsubmit = async (event) => { event.preventDefault(); try { const result = await request(`/api/projects/${projectId}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: byId("detail-title").value }) }); project = result.project; byId("project-title").textContent = project.title; byId("detail-title-value").textContent = project.title; byId("details-form").hidden = true; await loadProjects(projectId); } catch (error) { byId("status").textContent = error.message; } };
+byId("details-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const id = projectId;
+  if (!project || deletingProject) return;
+  try {
+    await request(`/api/projects/${id}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: byId("detail-title").value }),
+    });
+    if (projectId !== id || deletingProject) return;
+    byId("details-form").hidden = true;
+    await loadProjects(id, { preserveDraft: true });
+  } catch (error) {
+    if (projectId === id) byId("status").textContent = error.message;
+  }
+};
+byId("delete-project").onclick = async () => {
+  if (!project || deletingProject) return;
+  const { id, title } = project;
+  const draftWarning = current?.dirty ? "\n当前未保存的 MIDI 修改也会丢失。" : "";
+  if (!window.confirm(`删除项目「${title}」？\n所有 MIDI 版本、会话和聊天记录都会删除，且无法撤销。${draftWarning}`)) return;
+  const projectSessions = sessions;
+
+  deletingProject = true;
+  updateSaveButton();
+  byId("delete-project").disabled = true;
+  const status = byId("status");
+  status.textContent = "正在删除项目…";
+  try {
+    await request(`/api/projects/${id}`, { method: "DELETE" });
+    for (const session of projectSessions) drafts.delete(session.id);
+    if (projectId === id) {
+      await openProject();
+      if (!byId("project-tabs").hidden) selectTab("editor");
+    }
+    selectedSessions.delete(id);
+    byId("project-list").querySelector(`[data-project-id="${CSS.escape(id)}"]`)?.remove();
+    try {
+      await loadProjects(undefined, { preserveDraft: true });
+      status.textContent = `已删除项目「${title}」`;
+    } catch (error) {
+      status.textContent = `项目已删除，但刷新列表失败：${error.message}`;
+    }
+  } catch (error) {
+    status.textContent = `删除失败：${error.message}`;
+  } finally {
+    deletingProject = false;
+    updateSaveButton();
+    byId("delete-project").disabled = !project;
+  }
+};
 byId("remote-model-settings").onclick = () => { selectTab("settings"); loadRemoteModelSettings(); };
 byId("remote-provider").onchange = applyRemoteDefaults;
 byId("remote-base-url").oninput = updateRemoteKeyHint;
@@ -603,7 +987,23 @@ byId("remote-model-form").onsubmit = async (event) => {
     button.disabled = false;
   }
 };
-byId("save-project").onclick = async () => { if (!current || !current.dirty) return; byId("save-project").disabled = true; try { const result = await post(`/api/projects/${projectId}/manual`, { plan: current.plan, score: current.score }); current = { plan: result.plan, score: result.score, version: result.version, dirty: false }; await openProject(projectId); byId("status").textContent = `已保存版本 ${result.version}`; } catch (error) { byId("status").textContent = `保存失败：${error.message}`; } finally { byId("save-project").disabled = false; } };
+byId("save-project").onclick = async () => {
+  if (!current?.dirty || savingScore || deletingProject) return;
+  const id = projectId;
+  savingScore = true;
+  updateSaveButton();
+  try {
+    const result = await post(`/api/projects/${id}/manual`, { plan: current.plan, score: current.score });
+    if (projectId !== id || deletingProject) return;
+    await openProject(id);
+    if (projectId === id) byId("status").textContent = `已保存版本 ${result.version}`;
+  } catch (error) {
+    if (projectId === id) byId("status").textContent = `保存失败：${error.message}`;
+  } finally {
+    savingScore = false;
+    updateSaveButton();
+  }
+};
 byId("chat-session").onchange = (event) => openSession(event.target.value);
 byId("new-session").onclick = async () => {
   const id = projectId;
@@ -658,6 +1058,10 @@ byId("composer").onsubmit = async (event) => {
   const selected = sessionId;
   const text = prompt.value.trim();
   if (button.disabled || !id || !selected || !text) return;
+  if (rangeAnchor !== undefined || (timelineMode === "range" && timelineDrag)) {
+    status.textContent = "请先确定选区终点，或清除选区。";
+    return;
+  }
   if (current?.dirty) {
     status.textContent = "请先保存 MIDI 修改，再继续对话。";
     return;
@@ -666,7 +1070,12 @@ byId("composer").onsubmit = async (event) => {
   updateChatControls();
   status.textContent = "助手正在处理…";
   try {
-    const result = await post(`/api/projects/${id}/messages`, { text, session_id: selected });
+    const payload = { text, session_id: selected };
+    if (selectedRange) {
+      const [start_tick, end_tick] = selectedRange;
+      payload.timeline_range = { start_tick, end_tick, version: current.version };
+    }
+    const result = await post(`/api/projects/${id}/messages`, payload);
     if (drafts.get(selected)?.trim() === text) drafts.delete(selected);
     if (projectId !== id) return;
     if (sessionId === selected && prompt.value.trim() === text) prompt.value = "";
@@ -690,7 +1099,6 @@ byId("composer").onsubmit = async (event) => {
 };
 
 function resetTimeline() {
-  timelineDrag = null;
   const wrap = byId("piano-roll-wrap");
   const ruler = byId("bar-ruler");
   wrap.classList.toggle("has-score", !!current);
@@ -698,21 +1106,69 @@ function resetTimeline() {
   ruler.tabIndex = current ? 0 : -1;
   ruler.setAttribute("aria-disabled", String(!current));
   ruler.setAttribute("aria-valuemax", current?.score.length_ticks ?? 0);
-  byId("play").disabled = !current;
+  byId("play").disabled = !hasPlayableNotes();
   setPlayhead(0);
+  clearTimelineRange();
 }
+
+function renderTimelineSelection() {
+  const wrap = byId("piano-roll-wrap");
+  const rangeMode = timelineMode === "range";
+  let highlight = selectedRange;
+  if (rangeMode && rangeCursor !== undefined && (!selectedRange || rangeAnchor !== undefined)) {
+    const anchor = rangeAnchor ?? rangeCursor;
+    highlight = [Math.min(anchor, rangeCursor), Math.max(anchor, rangeCursor)];
+  }
+  wrap.classList.toggle("has-timeline-selection", !!highlight && !!current);
+  if (highlight && current) {
+    const scale = pixelsPerQuarter / current.score.ppq;
+    wrap.style.setProperty("--range-left", `${highlight[0] * scale}px`);
+    wrap.style.setProperty("--range-width", `${Math.max(1, (highlight[1] - highlight[0]) * scale)}px`);
+  }
+  ruler.classList.toggle("range-mode", rangeMode);
+  ruler.title = rangeMode ? "点击两个位置，或拖动选择时间段" : "点击或拖动定位试听起点";
+  ruler.setAttribute("aria-label", rangeMode ? "选段位置，按 Enter 确定端点" : "播放位置");
+  ruler.setAttribute("aria-valuenow", Math.round(rangeMode ? rangeCursor ?? selectedRange?.[1] ?? playheadTick : playheadTick));
+  byId("range-context").hidden = !selectedRange && rangeAnchor === undefined;
+  byId("range-context-text").textContent = selectedRange ? `AI 上下文：tick ${selectedRange[0]}–${selectedRange[1]}`
+    : rangeAnchor === undefined ? "" : `起点：tick ${rangeAnchor}。请选择终点。`;
+}
+
+function clearTimelineRange() {
+  const pointerId = timelineDrag?.pointerId;
+  timelineDrag = null;
+  if (pointerId !== undefined && ruler.hasPointerCapture(pointerId)) ruler.releasePointerCapture(pointerId);
+  selectedRange = undefined;
+  rangeAnchor = undefined;
+  rangeCursor = undefined;
+  renderTimelineSelection();
+}
+
+for (const mode of ["point", "range"]) {
+  byId(`timeline-${mode}`).onclick = () => {
+    if (timelineMode === mode) return;
+    byId(`timeline-${timelineMode}`).setAttribute("aria-pressed", "false");
+    timelineMode = mode;
+    byId(`timeline-${timelineMode}`).setAttribute("aria-pressed", "true");
+    clearTimelineRange();
+  };
+}
+byId("clear-range").onclick = () => {
+  clearTimelineRange();
+  byId("prompt").focus();
+};
 
 function setPlayhead(tick) {
   playheadTick = Math.max(0, Math.min(tick, current?.score.length_ticks ?? 0));
   const x = playheadTick / (current?.score.ppq ?? 1) * pixelsPerQuarter;
   byId("piano-roll-wrap").style.setProperty("--playhead-x", `${x}px`);
-  byId("bar-ruler").setAttribute("aria-valuenow", Math.round(playheadTick));
+  if (timelineMode === "point") ruler.setAttribute("aria-valuenow", Math.round(playheadTick));
 }
 
-function revealPlayhead() {
+function revealPlayhead(tick = playheadTick) {
   const wrap = byId("piano-roll-wrap");
   const keyboard = byId("piano-labels").offsetWidth;
-  const x = playheadTick / current.score.ppq * pixelsPerQuarter;
+  const x = tick / current.score.ppq * pixelsPerQuarter;
   const visibleWidth = wrap.clientWidth - keyboard;
   if (visibleWidth <= 0) return;
   if (x < wrap.scrollLeft) wrap.scrollLeft = x;
@@ -724,39 +1180,97 @@ function seekFromPointer(event) {
   setPlayhead(Math.round(x / pixelsPerQuarter * current.score.ppq));
 }
 
+function rangeTickFromPointer(event) {
+  const x = event.clientX - ruler.getBoundingClientRect().left;
+  return Math.max(0, Math.min(current.score.length_ticks, Math.round(x / pixelsPerQuarter * current.score.ppq)));
+}
+
+function chooseRangeEndpoint(tick) {
+  if (rangeAnchor === undefined) {
+    selectedRange = undefined;
+    rangeAnchor = tick;
+    rangeCursor = tick;
+  } else if (rangeAnchor !== tick) {
+    selectedRange = [Math.min(rangeAnchor, tick), Math.max(rangeAnchor, tick)];
+    rangeAnchor = undefined;
+    rangeCursor = undefined;
+  } else {
+    rangeCursor = tick;
+  }
+  renderTimelineSelection();
+}
+
 const ruler = byId("bar-ruler");
 ruler.onpointerdown = (event) => {
   if (!current || !event.isPrimary || event.button !== 0) return;
   ruler.focus({ preventScroll: true });
   ruler.setPointerCapture(event.pointerId);
+  if (timelineMode === "range") {
+    timelineDrag = { pointerId: event.pointerId, start: rangeTickFromPointer(event), x: event.clientX };
+    return;
+  }
   timelineDrag = { pointerId: event.pointerId, resume: !!playback };
   stopPlayback();
   seekFromPointer(event);
 };
 ruler.onpointermove = (event) => {
-  if (timelineDrag?.pointerId === event.pointerId) seekFromPointer(event);
+  if (timelineDrag?.pointerId !== event.pointerId) return;
+  if (timelineMode === "range") {
+    if (rangeAnchor === undefined && Math.abs(event.clientX - timelineDrag.x) >= 4) {
+      selectedRange = undefined;
+      rangeAnchor = timelineDrag.start;
+    }
+    if (rangeAnchor === undefined) return;
+    rangeCursor = rangeTickFromPointer(event);
+    renderTimelineSelection();
+  } else seekFromPointer(event);
 };
 ruler.onpointerup = (event) => {
   if (timelineDrag?.pointerId !== event.pointerId) return;
+  if (timelineMode === "range") {
+    const tick = rangeTickFromPointer(event);
+    if (rangeAnchor === undefined && Math.abs(event.clientX - timelineDrag.x) >= 4) rangeAnchor = timelineDrag.start;
+    timelineDrag = null;
+    chooseRangeEndpoint(tick);
+    return;
+  }
   seekFromPointer(event);
   const { resume } = timelineDrag;
   timelineDrag = null;
   if (resume) startPlayback();
 };
 ruler.onlostpointercapture = (event) => {
-  if (timelineDrag?.pointerId === event.pointerId) timelineDrag = null;
+  if (timelineDrag?.pointerId !== event.pointerId) return;
+  if (timelineMode === "range") clearTimelineRange();
+  else timelineDrag = null;
 };
 ruler.onkeydown = (event) => {
   if (!current || timelineDrag) return;
+  if (timelineMode === "range" && event.key === "Escape") {
+    clearTimelineRange();
+    return;
+  }
+  if (timelineMode === "range" && event.key === "Enter") {
+    event.preventDefault();
+    chooseRangeEndpoint(rangeCursor ?? selectedRange?.[1] ?? Math.round(playheadTick));
+    return;
+  }
   const step = current.score.ppq / 2;
+  const position = timelineMode === "range" ? rangeCursor ?? selectedRange?.[1] ?? playheadTick : playheadTick;
   const positions = {
-    ArrowLeft: playheadTick - step, ArrowDown: playheadTick - step,
-    ArrowRight: playheadTick + step, ArrowUp: playheadTick + step,
+    ArrowLeft: position - step, ArrowDown: position - step,
+    ArrowRight: position + step, ArrowUp: position + step,
     Home: 0, End: current.score.length_ticks,
   };
   const tick = positions[event.key];
   if (typeof tick !== "number") return;
   event.preventDefault();
+  if (timelineMode === "range") {
+    rangeCursor = Math.max(0, Math.min(current.score.length_ticks, Math.round(tick)));
+    renderTimelineSelection();
+    revealPlayhead(rangeCursor);
+    return;
+  }
   const resume = !!playback;
   stopPlayback();
   setPlayhead(Math.round(tick));
@@ -769,6 +1283,69 @@ function playbackTick(state) {
   return state.startTick + elapsed / state.secondsPerTick;
 }
 
+function hasPlayableNotes() {
+  return current?.score.tracks.some((track) => !track.muted && track.notes.length > 0) ?? false;
+}
+
+const trackPanel = byId("track-panel");
+const trackDivider = byId("track-divider");
+const editorWorkspace = trackDivider.parentElement;
+let trackResize;
+
+function trackWidthRange() {
+  const style = getComputedStyle(editorWorkspace);
+  const width = (property) => parseFloat(style.getPropertyValue(property));
+  const min = width("--track-min-width");
+  const available = editorWorkspace.clientWidth - width("--assistant-column-width")
+    - width("--divider-width") - width("--editor-min-width");
+  return { min, max: Math.max(min, Math.min(width("--track-max-width"), available)) };
+}
+
+function updateTrackDivider() {
+  if (!trackDivider.getClientRects().length) return;
+  const { min, max } = trackWidthRange();
+  trackDivider.setAttribute("aria-valuemin", min);
+  trackDivider.setAttribute("aria-valuemax", max);
+  trackDivider.setAttribute("aria-valuenow", trackPanel.offsetWidth);
+}
+
+function resizeTrackPanel(width) {
+  const { min, max } = trackWidthRange();
+  editorWorkspace.style.setProperty("--track-width", `${Math.min(max, Math.max(min, width))}px`);
+  updateTrackDivider();
+}
+
+trackDivider.onpointerdown = (event) => {
+  if (!event.isPrimary || event.button !== 0 || trackResize) return;
+  event.preventDefault();
+  trackDivider.focus({ preventScroll: true });
+  trackDivider.setPointerCapture(event.pointerId);
+  trackResize = { pointerId: event.pointerId, x: event.clientX, width: trackPanel.offsetWidth };
+  trackDivider.classList.add("dragging");
+  editorWorkspace.classList.add("resizing-tracks");
+};
+trackDivider.onpointermove = (event) => {
+  if (trackResize?.pointerId === event.pointerId) {
+    resizeTrackPanel(trackResize.width + event.clientX - trackResize.x);
+  }
+};
+trackDivider.onlostpointercapture = () => {
+  trackResize = undefined;
+  trackDivider.classList.remove("dragging");
+  editorWorkspace.classList.remove("resizing-tracks");
+};
+trackDivider.onkeydown = (event) => {
+  const { min, max } = trackWidthRange();
+  const width = trackPanel.offsetWidth;
+  const sizes = { ArrowLeft: width - 16, ArrowRight: width + 16, Home: min, End: max };
+  if (!Object.hasOwn(sizes, event.key)) return;
+  event.preventDefault();
+  resizeTrackPanel(sizes[event.key]);
+};
+const trackLayoutObserver = new ResizeObserver(updateTrackDivider);
+trackLayoutObserver.observe(editorWorkspace);
+trackLayoutObserver.observe(trackPanel);
+
 function stopPlayback(text = "") {
   if (playback) {
     const state = playback;
@@ -777,7 +1354,7 @@ function stopPlayback(text = "") {
     if (state.startTime !== undefined) setPlayhead(playbackTick(state));
     state.context.close().catch(() => {});
   }
-  byId("play").disabled = !current;
+  byId("play").disabled = !hasPlayableNotes();
   byId("stop").disabled = true;
   byId("playback-status").textContent = text;
 }
@@ -844,7 +1421,7 @@ function scheduleNote(context, output, instrument, note, start, duration, noise)
 }
 
 async function startPlayback() {
-  if (!current || playback || timelineDrag) return;
+  if (!hasPlayableNotes() || playback || timelineDrag) return;
   const status = byId("playback-status");
   const { plan, score } = current;
   const startTick = playheadTick;
@@ -870,16 +1447,32 @@ async function startPlayback() {
 
     const master = context.createGain();
     master.connect(context.destination);
-    const noise = score.tracks.some((track) => track.role === "drums") ? drumNoise(context) : null;
+    const noise = score.tracks.some((track) => instrumentByTrack(track) === "drums") ? drumNoise(context) : null;
+    const vocalSamples = new Map();
+    for (const track of score.tracks) {
+      if (track.muted || !isVocalTrack(track)) continue;
+      const manifest = await voiceManifest(track.voice_bank);
+      if (!manifest) throw new Error(`人声轨「${track.name}」没有可用音源`);
+      const aliases = new Set(track.notes.map((note) => voiceSampleAlias(manifest, note.vocal?.lyric)).filter(Boolean));
+      for (const alias of aliases) vocalSamples.set(`${track.voice_bank}:${alias}`, await loadVoiceSample(context, manifest, alias));
+    }
     const startTime = state.startTime = context.currentTime + .08;
     for (const track of score.tracks) {
+      if (track.muted) continue;
       for (const note of track.notes) {
         const endTick = note.tick + note.duration;
         if (endTick <= startTick) continue;
         const noteStart = Math.max(note.tick, startTick);
-        scheduleNote(context, master, instrumentByTrack(track), note,
-          startTime + (noteStart - startTick) * secondsPerTick,
-          (endTick - noteStart) * secondsPerTick, noise);
+        const start = startTime + (noteStart - startTick) * secondsPerTick;
+        const duration = (endTick - noteStart) * secondsPerTick;
+        if (isVocalTrack(track)) {
+          const manifest = await voiceManifest(track.voice_bank);
+          const alias = voiceSampleAlias(manifest, note.vocal?.lyric);
+          const sample = vocalSamples.get(`${track.voice_bank}:${alias}`);
+          if (sample) scheduleVocal(context, master, track, note, sample, start, (noteStart - note.tick) * secondsPerTick, duration);
+        } else {
+          scheduleNote(context, master, instrumentByTrack(track), note, start, duration, noise);
+        }
       }
     }
     status.textContent = "正在试听";
@@ -908,7 +1501,7 @@ byId("stop").onclick = () => stopPlayback("已停止");
 document.addEventListener("keydown", (event) => {
   if (event.key !== " " || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
-  if (!current || timelineDrag || byId("tab-editor").hidden) return;
+  if (!hasPlayableNotes() || timelineDrag || byId("tab-editor").hidden) return;
 
   const target = event.target;
   if (target instanceof HTMLElement) {

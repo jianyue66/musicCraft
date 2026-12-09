@@ -42,6 +42,10 @@ class ConversationChanged(ValueError):
     """The model response was based on an outdated conversation or score."""
 
 
+class ProjectNotFound(LookupError):
+    """The project no longer exists when a write is attempted."""
+
+
 class ProjectStore:
     def __init__(self, path: str | None = None) -> None:
         database = path or os.getenv("MUSICCRAFT_DB_PATH", "~/.local/share/musiccraft/projects.sqlite3")
@@ -93,6 +97,7 @@ class ProjectStore:
             """)
             self.connection.execute("UPDATE turns SET session_id = project_id WHERE session_id IS NULL")
             self.connection.execute("CREATE INDEX IF NOT EXISTS turns_session ON turns(project_id, session_id, id)")
+        self.connection.execute("PRAGMA foreign_keys=ON")
 
     def close(self) -> None:
         self.connection.close()
@@ -109,18 +114,33 @@ class ProjectStore:
             )
 
     def create(self, title: str = "未命名 MIDI 项目") -> Project:
-        project = Project(str(uuid.uuid4()), title[:100] or "未命名 MIDI 项目", _now(), _now())
         with self.write_lock, self.connection:
-            self.connection.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", tuple(asdict(project).values()))
-            self.connection.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
-                                    (project.id, project.id, "默认会话", project.created_at))
+            return self._insert_project(title)
+
+    def _insert_project(self, title: str) -> Project:
+        now = _now()
+        project = Project(str(uuid.uuid4()), title[:100] or "未命名 MIDI 项目", now, now)
+        self.connection.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", tuple(asdict(project).values()))
+        self.connection.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                                (project.id, project.id, "默认会话", now))
+        return project
+
+    def create_import(self, title: str, plan: dict, score: dict, midi: bytes) -> Project:
+        with self.write_lock, self.connection:
+            project = self._insert_project(title)
+            self._insert_version(project.id, 1, "导入 MIDI 文件", plan, score, midi, project.created_at)
         return project
 
     def update(self, project_id: str, title: str) -> Project | None:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("UPDATE projects SET title = ?, updated_at = ? WHERE id = ?", (title[:100] or "未命名 MIDI 项目", now, project_id))
-        return self.get(project_id)
+            return self.get(project_id)
+
+    def delete(self, project_id: str) -> bool:
+        with self.write_lock, self.connection:
+            # The foreign keys cascade to versions, sessions and conversation turns.
+            return self.connection.execute("DELETE FROM projects WHERE id = ?", (project_id,)).rowcount == 1
 
     def list(self) -> list[Project]:
         rows = self.connection.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
@@ -129,6 +149,10 @@ class ProjectStore:
     def get(self, project_id: str) -> Project | None:
         row = self.connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         return Project(**dict(row)) if row else None
+
+    def _require_project(self, project_id: str) -> None:
+        if self.get(project_id) is None:
+            raise ProjectNotFound("项目不存在或已被删除。")
 
     def detail(self, project_id: str) -> dict[str, Any] | None:
         project = self.get(project_id)
@@ -156,6 +180,8 @@ class ProjectStore:
 
     def create_session(self, project_id: str, title: str) -> Session:
         with self.write_lock, self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._require_project(project_id)
             if not title:
                 count = self.connection.execute("SELECT COUNT(*) FROM sessions WHERE project_id = ?", (project_id,)).fetchone()[0]
                 title = f"会话 {count + 1}"
@@ -210,6 +236,7 @@ class ProjectStore:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            self._require_project(project_id)
             self._check_revision(project_id, session_id, expected)
             self._append_exchange(project_id, session_id, request, question, now)
             self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
@@ -219,6 +246,7 @@ class ProjectStore:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            self._require_project(project_id)
             if session_id is not None and expected is not None:
                 self._check_revision(project_id, session_id, expected)
             row = self.connection.execute("SELECT COALESCE(MAX(version_no), 0) + 1 AS next FROM versions WHERE project_id = ?", (project_id,)).fetchone()
@@ -226,9 +254,17 @@ class ProjectStore:
             if session_id is not None:
                 reply = json.dumps({"version": version, "plan": plan}, ensure_ascii=False, separators=(",", ":"))
                 self._append_exchange(project_id, session_id, request, reply, now)
-            self.connection.execute("INSERT INTO versions(project_id, version_no, request, plan_json, score_json, midi, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (project_id, version, request, json.dumps(plan, ensure_ascii=False), json.dumps(score, ensure_ascii=False), midi, now))
+            self._insert_version(project_id, version, request, plan, score, midi, now)
             self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
         return version
+
+    def _insert_version(self, project_id: str, version: int, request: str, plan: dict,
+                        score: dict, midi: bytes, now: str) -> None:
+        self.connection.execute("""
+            INSERT INTO versions(project_id, version_no, request, plan_json, score_json, midi, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (project_id, version, request, json.dumps(plan, ensure_ascii=False),
+              json.dumps(score, ensure_ascii=False), midi, now))
 
     def midi(self, project_id: str, version: int) -> bytes | None:
         row = self.connection.execute("SELECT midi FROM versions WHERE project_id = ? AND version_no = ?", (project_id, version)).fetchone()

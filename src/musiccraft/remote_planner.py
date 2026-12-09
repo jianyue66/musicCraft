@@ -2,12 +2,14 @@
 
 import json
 import os
+import sqlite3
 from dataclasses import dataclass, field
 from math import isfinite
 
 import httpx
 
 from .planner import KEY_SIGNATURES, STYLES, TRACK_ROLES
+from .rhyme import RhymeBook, data_dir
 
 EXAMPLE = {"type": "edit", "operations": [{"type": "update_note", "track": "melody", "note_id": "melody-1", "changes": {"pitch": 64}}]}
 PROVIDERS = {"deepseek", "glm", "openai"}
@@ -18,23 +20,31 @@ MAX_CONTEXT_LIMIT = 2_000_000
 DEFAULT_MAX_TOKENS = 8192
 MIN_MAX_TOKENS = 256
 MAX_MAX_TOKENS = 131072
-SYSTEM_PROMPT = f"""You are a MIDI music assistant. Always return exactly one valid JSON object and no Markdown, explanation, comments, or code fences.
-When the project state is empty, generate a new score with this exact compact shape:
+SYSTEM_PROMPT = "You are a MIDI music assistant. Return exactly one JSON object, without Markdown or commentary."
+PLAN_OPTIONS = f"Valid keys: {json.dumps(KEY_SIGNATURES)}; styles: {json.dumps(STYLES)}; roles: {json.dumps(TRACK_ROLES)}."
+QUESTION_RULE = 'If clarification is needed, return {"type":"question","question":"..."} in the user\'s language. Use the conversation to interpret short answers.'
+GENERATE_PROMPT = f"""Generate a score in this format:
 {{"type":"generate","plan":{{"tempo":90,"key":"C","mode":"major","meter":[4,4],"bars":8,"style":"pop","tracks":["piano","bass","melody","drums"]}},"seed_melody":[{{"degree":0,"tick":0,"duration":240}},{{"degree":2,"tick":240,"duration":240}}]}}
-For a new project, use type generate. The plan must contain only tempo (integer 40-220), key, mode (major or minor), meter ([3,4], [4,4], or [6,8]), bars (integer 1-32), style, and tracks. seed_melody must contain 2-16 notes. Every seed note must contain only integer degree (-14..14), tick (0 or greater), and duration (1..3840). Keep the response short: normally use 8 seed notes and do not add optional fields.
-For an existing project, return either {{"type":"question","question":"..."}} or {{"type":"edit","operations":[...]}}.
-Use edit operations only from this language:
+Use only the shown fields. Tempo: integer 40–220; bars: integer 1–32; mode: major or minor; meter: [3,4], [4,4], or [6,8]. Use 2–16 seed notes (normally 8), with integer degree -14..14, tick >= 0, duration 1..3840.
+{PLAN_OPTIONS}
+{QUESTION_RULE}"""
+EDIT_PROMPT = f"""For this score, return {{"type":"edit","operations":[...]}}. Use only these operations:
 - update_plan: {{"changes": {{"tempo": 40-220, "key": ..., "mode": "major"|"minor", "meter": [3,4]|[4,4]|[6,8], "bars": 1-32, "style": ..., "tracks": [...]}}}}
-- set_instrument: {{"track":"existing role", "instrument":"valid role used as an instrument ID"}}. Changes the sound without rewriting notes. Do not swap between drums and pitched instruments.
+- set_instrument: {{"track":"existing role", "instrument":"valid instrument ID"}}. Changes the sound without rewriting notes. At most one track can use drums and at most 15 tracks can use pitched instruments.
 - update_note: {{"track":"existing role", "note_id":"...", "changes": {{"pitch":0-127, "tick":0+, "duration":1-3840, "velocity":1-127}}}}
-- delete_notes: {{"track":"...", "note_ids":["..."]}}
-- insert_notes: {{"track":"...", "notes":[{{"id":"new-id","pitch":0-127,"tick":0,"duration":1-3840,"velocity":1-127}}]}}
-- transpose_notes: {{"track":"...", "note_ids":["..."], "semitones":-24..24}}
-Only change what the user asks for. If you need the user's preferences or clarification about an ambiguous request, return a concise question in the user's language and wait for the answer before editing. Use the prior conversation to interpret short answers and avoid asking questions that have already been answered.
-For a new project, use generate with the compact shape above. Valid keys are {json.dumps(KEY_SIGNATURES)}, styles are {json.dumps(STYLES)}, and roles are {json.dumps(TRACK_ROLES)}.
-Instrument IDs: piano (钢琴), bass (贝斯), drums (鼓组), melody (弦乐合奏), electric_piano (电钢琴), nylon_guitar (尼龙弦吉他), violin (小提琴), cello (大提琴), flute (长笛), pad (合成器铺底). To add or remove independent parts, use update_plan with the complete desired tracks list; newly added roles get locally arranged notes. Refer to tracks by role, even when an instrument override is set.
-Place newly generated notes on the eighth-note grid (PPQ / 2 ticks, normally 240). Keep existing note timings unless the user asks to move them.
-Example edit: {json.dumps(EXAMPLE, ensure_ascii=False)}"""
+- insert_notes: {{"track":"...", "notes":[{{"id":"new-id","pitch":0-127,"tick":0,"duration":1-3840,"velocity":1-127}}]}}. Set optional snap:false for exact timing; default snaps to eighth notes.
+Batch operations below take track and exactly one of note_ids (existing IDs) or selection. Prefer selection for regions: {{"bars":[2,4],"pitch":[60,72]}} (inclusive bars and pitches, bars start at 1), {{"ticks":[0,480]}} (end exclusive), or {{"all":true}}. Time filters match note starts, using current meter and score PPQ. Do not combine bars and ticks.
+- delete_notes: no extra fields.
+- transpose_notes: semitones (-24..24).
+- move_notes: signed offset_ticks; preserves durations.
+- quantize_notes: grid_ticks (1..4*PPQ), rounds starts to the nearest grid from tick zero, ties forward. E.g. PPQ/4 for sixteenth notes.
+- scale_durations: percent (1..400); preserves starts. E.g. 50 halves durations.
+- change_velocity: exactly one of velocity (1..127), delta (-126..126, clamped to 1..127), or ramp ([first,last] values 1..127, interpolated by onset time).
+- duplicate_notes: signed offset_ticks relative to original starts, optional target_track (existing role, default same track). Use a nonzero offset on the same track. Copies get fresh IDs.
+Operations run in order. Keep note starts, ends, and pitches within score limits. Extend bars before editing if needed; keep existing timing unless asked to change it.
+Only change what the user requests. {QUESTION_RULE}
+{PLAN_OPTIONS} These roles are also instrument IDs (melody = strings), and vocal is the UTAU human-voice instrument. To add or remove tracks, use update_plan with the complete tracks list, preserving custom roles unless asked to remove them. New roles must be from the listed roles and get arranged notes. Address tracks by role, not name or instrument. Vocal tuning is edited in note properties.
+Example: {json.dumps(EXAMPLE, separators=(',', ':'))}"""
 
 
 class RemotePlannerError(Exception):
@@ -53,16 +63,30 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_messages(text: str, current: dict | None, history: list[dict[str, str]], limit: int) -> list[dict[str, str]]:
+def build_messages(text: str, current: dict | None, history: list[dict[str, str]], limit: int,
+                   *, rhyme_reference: dict | None = None) -> list[dict[str, str]]:
     system = SYSTEM_PROMPT
     if current:
-        system += "\nCurrent project state (plan and score JSON):\n" + _json(current)
-        system += "\nReturn edit operations against this exact score; preserve unspecified notes."
+        system += "\n" + EDIT_PROMPT + "\nCurrent plan and score:\n" + _json(current)
+        if "timeline_range" in current:
+            system += ("\nThe user selected timeline_range for this request. It uses absolute score ticks "
+                       "[start_tick, end_tick). Resolve 'this section' to these bounds. For note edits "
+                       "without a more explicit time scope, use this range; match notes by onset. "
+                       "Use other ranges when the user explicitly requests them.")
+    else:
+        system += "\n" + GENERATE_PROMPT
     system_message = {"role": "system", "content": system}
     user_message = {"role": "user", "content": text}
     remaining = limit - len(_json([system_message, user_message]))
     if remaining < 0:
         raise ContextLimitExceeded("当前乐谱和本次指令超出上下文长度限制，请在远程模型设置中调高限制。")
+    if rhyme_reference:
+        extra = ("\nLocal 中华新韵 reference (tone numbers 1–4). These are candidates, not "
+                 "contextual pronunciations; use the intended reading.\n" + _json(rhyme_reference))
+        updated = {**system_message, "content": system + extra}
+        available = limit - len(_json([updated, user_message]))
+        if available >= 0:
+            system_message, remaining = updated, available
 
     # Retain the newest complete exchanges in chronological order.
     retained = []
@@ -161,7 +185,11 @@ class RemotePlanner:
     def plan(self, text: str, current: dict | None = None, history: list[dict[str, str]] | None = None) -> dict:
         if not self.endpoint or not self.api_key:
             raise RemotePlannerError("请先在远程模型设置中配置 Base URL 和 API Key。")
-        messages = build_messages(text, current, history or [], self.context_limit)
+        try:
+            rhyme_reference = RhymeBook(data_dir() / "xinyun.sqlite3").prompt_context(text)
+        except sqlite3.Error:
+            rhyme_reference = None
+        messages = build_messages(text, current, history or [], self.context_limit, rhyme_reference=rhyme_reference)
         token_limit = "max_completion_tokens" if self.provider == "openai" else "max_tokens"
         try:
             response = httpx.post(

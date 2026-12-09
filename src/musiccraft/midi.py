@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from io import BytesIO
 
 from mido import Message, MetaMessage, MidiFile, MidiTrack, bpm2tempo
+from mido.midifiles.meta import UnknownMetaMessage
 
 from .planner import MusicPlan, PITCHES
 
 PPQ = 480
+DRUM_CHANNEL = 9
+PITCHED_CHANNELS = tuple(channel for channel in range(16) if channel != DRUM_CHANNEL)
 SCALES = {"major": (0, 2, 4, 5, 7, 9, 11), "minor": (0, 2, 3, 5, 7, 8, 10)}
 PROGRESSIONS = {
     "pop": (0, 4, 5, 3), "lofi": (0, 5, 2, 4), "jazz": (1, 4, 0, 5),
@@ -32,6 +35,7 @@ class Note:
     tick: int
     duration: int
     velocity: int
+    vocal: dict | None = None
 
 
 @dataclass
@@ -40,6 +44,9 @@ class Track:
     name: str
     notes: list[Note]
     instrument: str | None = None
+    muted: bool = False
+    voice_bank: str | None = None
+    root_pitch: int = 60
 
 
 @dataclass
@@ -125,13 +132,27 @@ def encode_midi(plan: MusicPlan, score: MusicScore) -> bytes:
         MetaMessage("key_signature", key=plan.key + ("m" if plan.mode == "minor" else "")),
         MetaMessage("end_of_track", time=score.length_ticks),
     ])
-    for part in score.tracks:
-        instrument = part.role if part.instrument is None else part.instrument
-        if (instrument == "drums") != (part.role == "drums"):
-            raise ValueError("鼓组和旋律音轨不能互换音色。")
-        _, name, program, _ = INSTRUMENTS[instrument]
-        channel = INSTRUMENTS[part.role][3]
-        track = midi.add_track(name)
+    instruments = [INSTRUMENTS["piano" if part.instrument == "vocal" else part.instrument or part.role]
+                   for part in score.tracks]
+    if sum(instrument[2] is None for instrument in instruments) > 1:
+        raise ValueError("标准 MIDI 导出只支持一条鼓组轨道。")
+    if sum(instrument[2] is not None for instrument in instruments) > len(PITCHED_CHANNELS):
+        raise ValueError("标准 MIDI 导出最多支持 15 条旋律轨道。")
+    # Keep the original channels for legacy roles when possible. Assign each
+    # additional pitched track a separate channel, even for repeated sounds.
+    preferred = {part.role: INSTRUMENTS[part.role][3]
+                 for part, instrument in zip(score.tracks, instruments)
+                 if instrument[2] is not None and part.role in INSTRUMENTS and part.role != "drums"}
+    free_channels = iter(channel for channel in PITCHED_CHANNELS if channel not in preferred.values())
+    for part, instrument in zip(score.tracks, instruments):
+        _, fallback_name, program, _ = instrument
+        if program is None:
+            channel = DRUM_CHANNEL
+        else:
+            channel = preferred[part.role] if part.role in preferred else next(free_channels)
+        track = midi.add_track()
+        # Write UTF-8 track names without changing Mido's process-wide meta charset.
+        track.append(UnknownMetaMessage(0x03, data=(part.name or fallback_name).encode("utf-8")))
         if program is not None:
             track.append(Message("program_change", channel=channel, program=program))
         events = []
@@ -139,7 +160,9 @@ def encode_midi(plan: MusicPlan, score: MusicScore) -> bytes:
             events.append((note.tick, note.velocity, note.pitch))
             events.append((note.tick + note.duration, 0, note.pitch))
         previous = 0
-        for tick, velocity, pitch in sorted(events):
+        # End a note before retriggering it at the same tick, but keep the
+        # original order of simultaneous onsets (notably for overlapping notes).
+        for tick, velocity, pitch in sorted(events, key=lambda event: (event[0], event[1] != 0)):
             track.append(Message("note_on" if velocity else "note_off", channel=channel,
                                  note=pitch, velocity=velocity, time=tick - previous))
             previous = tick
