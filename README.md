@@ -8,11 +8,11 @@
 uv run --locked musiccraft
 ```
 
-打开 <http://127.0.0.1:8000>。如果服务运行在远程服务器，可转发 8000 端口。端口冲突时可在启动命令末尾加 `--port 8080`。
+打开 <http://127.0.0.1:8000>。工作台是单人应用，只监听本机。如果服务运行在远程服务器，可用 `ssh -L 8000:127.0.0.1:8000 用户@服务器` 转发，再打开本机地址。端口冲突时可在启动命令末尾加 `--port 8080`。
 
 在侧栏点击 **远程模型**，选择 DeepSeek、GLM 或 OpenAI，填写 API Key 并保存。页面会提供默认地址和模型 ID，也可以改成服务商提供的值。Base URL 可以是 API 根地址，也可以是完整的 `/chat/completions` 地址。模型和网关需支持 Chat Completions 的 JSON 模式。
 
-配置即时生效，并保存到本地项目数据库。配置接口不会返回 API Key；数据库中仍保存密钥，请勿公开分享数据库文件。更换 API 格式或 Base URL 时，需要输入对应的密钥。
+配置即时生效，并保存到本地项目数据库。配置接口不会返回 API Key；数据库中仍保存密钥，请勿公开分享数据库文件。更换 API 格式或 Base URL 时，需要输入对应的密钥。设置了 `DEEPSEEK_MAX_TOKENS` 时，网页会显示该值，但不能覆盖它。
 
 **上下文长度限制**默认是 128,000 字符，涵盖发送给模型的系统指令、最新乐谱、对话历史和本次输入，以序列化后的 `messages` 计算，不等于供应商的 token 上限。历史过长时按完整问答轮次从最早开始省略，本地记录仍保留；如果乐谱和本次输入本身就超出限制，页面会提示调高设置。
 
@@ -79,4 +79,10 @@ MIDI 编辑器左侧的轨道编辑栏位于轨道卡片上方。左右拖动轨
                                   └→ Web Audio 试听
 ```
 
-试听与导出使用同一份 `MusicScore` 音符数据。`GET /api/projects/:id` 返回会话列表；`POST /api/projects/:id/sessions` 创建会话，`GET` / `PUT /api/projects/:id/sessions/:session_id` 读取或重命名。`POST /api/projects/:id/messages` 接收 `text` 和可选的 `session_id`，未指定时使用默认会话。版本下载接口为 `GET /api/projects/:id/versions/:version/midi`。
+试听与导出使用同一份 `MusicScore` 音符数据。`GET /api/projects/:id` 返回会话列表、版本摘要和最新乐谱（`latest_version`）；旧乐谱通过 `GET /api/projects/:id/versions/:version` 读取。`POST /api/projects/:id/sessions` 创建会话，`GET` / `PUT /api/projects/:id/sessions/:session_id` 读取或重命名。`POST /api/projects/:id/messages` 接收 `text` 和可选的 `session_id`，未指定时使用默认会话。保存和生成接口不返回 MIDI 文件；下载接口为 `GET /api/projects/:id/versions/:version/midi`。
+
+## 测试
+
+```bash
+uv run --locked python -m unittest discover -s tests
+```

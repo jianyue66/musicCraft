@@ -1,7 +1,6 @@
 """Local HTTP interface for the workbench."""
 
 import argparse
-import base64
 import json
 import os
 import re
@@ -16,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from .midi import arrange, encode_midi
 from .projects import ConversationChanged, ProjectNotFound, ProjectStore
-from .editing import MAX_OPERATIONS, EditError, apply_edits, validate_plan, validate_tracks
+from .editing import MAX_OPERATIONS, EditError, apply_edits, validate_plan, validate_score
 from .midi import MusicScore
 from .midi_import import decode_midi
 from .planner import MusicPlan
@@ -41,6 +40,7 @@ REMOTE_MODEL_SETTING = "remote_model"
 class WorkbenchServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], planner: RemotePlanner, store: ProjectStore) -> None:
         self.planner = planner
+        self.max_tokens_locked = os.getenv("DEEPSEEK_MAX_TOKENS") is not None
         self.store = store
         self.settings_lock = Lock()
         self.voices = VoiceLibrary(Path(os.getenv("MUSICCRAFT_VOICE_DIR", "voice")).resolve())
@@ -54,7 +54,7 @@ class WorkbenchServer(ThreadingHTTPServer):
                 **payload,
                 "timeout": payload.get("timeout", current.timeout),
                 "context_limit": payload.get("context_limit", current.context_limit),
-                "max_tokens": payload.get("max_tokens", current.max_tokens),
+                "max_tokens": current.max_tokens if self.max_tokens_locked else payload.get("max_tokens", current.max_tokens),
             }
             reuse_key = payload.get("api_key", "") == "" and bool(current.api_key)
             if reuse_key:
@@ -69,6 +69,20 @@ class WorkbenchServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server: WorkbenchServer
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # An SSH tunnel can use a different local port from the server.
+        host = self.headers.get("Host", "").lower()
+        if not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host):
+            self.send_error(403)
+            return False
+        origin = self.headers.get("Origin")
+        if self.command in {"POST", "PUT", "DELETE"} and origin is not None and origin != f"http://{host}":
+            self.send_error(403)
+            return False
+        return True
 
     def send_bytes(self, status: int, content_type: str, body: bytes, *, no_store: bool = False) -> None:
         self.send_response(status)
@@ -117,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "找不到此人声音源或音素。"})
             return
         if path == "/api/settings/remote-model":
-            self.send_json(200, self.server.planner.public_config(), no_store=True)
+            self.send_remote_model(self.server.planner)
             return
         if path == "/api/projects":
             self.send_json(200, {"projects": [asdict(project) for project in self.server.store.list()]})
@@ -132,9 +146,17 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_json(200, {"session": asdict(session), "turns": self.server.store.turns(project_id, session_id)})
                 return
-            if len(parts) == 7 and parts[4] == "versions" and parts[6] == "midi":
+            if parts[4:5] == ["versions"] and (len(parts) == 6 or (len(parts) == 7 and parts[6] == "midi")):
                 try: version = int(parts[5])
                 except ValueError: version = 0
+                if not 0 < version <= 2**63 - 1:
+                    self.send_error(404)
+                    return
+                if len(parts) == 6:
+                    detail = self.server.store.version(parts[3], version)
+                    if detail is None: self.send_error(404)
+                    else: self.send_json(200, detail)
+                    return
                 midi = self.server.store.midi(parts[3], version)
                 if midi is None: self.send_error(404)
                 else:
@@ -226,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "手动编辑数据无效。"}); return
             try:
                 validate_plan(payload["plan"], editable=True)
-                validate_tracks(payload["plan"], payload["score"])
+                validate_score(payload["plan"], payload["score"])
                 plan = _plan_from_dict(payload["plan"])
                 score = _score_from_dict(payload["score"])
                 midi = encode_midi(plan, score)
@@ -236,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except (ValueError, KeyError, TypeError) as error:
                 self.send_json(422, {"error": f"手动编辑数据未通过校验：{error}"}); return
-            self.send_json(201, {"project_id": project_id, "version": version, "type": "manual", "plan": payload["plan"], "score": payload["score"], "midi_base64": base64.b64encode(midi).decode("ascii")})
+            self.send_json(201, {"project_id": project_id, "version": version, "type": "manual"})
             return
         if len(parts) != 5 or parts[1:3] != ["api", "projects"] or parts[4] != "messages":
             self.send_error(404)
@@ -320,6 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                 score_data = asdict(arrange(_plan_from_dict(plan_data)))
                 operations = operations[initial_count:]
             plan_data, score_data = apply_edits(plan_data, score_data, operations)
+            validate_score(plan_data, score_data)
             plan = _plan_from_dict(plan_data)
             score = _score_from_dict(score_data)
             midi = encode_midi(plan, score)
@@ -337,10 +360,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(201, {
             "project_id": project_id, "session_id": session_id, "version": version,
-            "type": response["type"], "operations": response.get("operations", []), "seed_melody": response.get("seed_melody"), "plan": plan_data,
-            "planner_source": planner.provider,
-            "score": score_data,
-            "midi_base64": base64.b64encode(midi).decode("ascii"),
+            "type": response["type"],
         })
 
     def do_PUT(self) -> None:
@@ -420,7 +440,10 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.send_json(500, {"error": "无法保存远程模型配置。"})
             return
-        self.send_json(200, planner.public_config(), no_store=True)
+        self.send_remote_model(planner)
+
+    def send_remote_model(self, planner: RemotePlanner) -> None:
+        self.send_json(200, {**planner.public_config(), "max_tokens_locked": self.server.max_tokens_locked}, no_store=True)
 
     def rhyme_unavailable(self) -> None:
         self.send_json(503, {"error": "韵书暂不可用，请运行 scripts/fetch_xinyun.py 导入或重建数据。"})
@@ -533,12 +556,16 @@ def _score_from_dict(value: dict) -> MusicScore:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="运行 musicCraft 本地 MIDI 工作台")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", choices=("127.0.0.1", "localhost"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     store = ProjectStore()
     try:
-        with WorkbenchServer((args.host, args.port), _load_planner(store), store) as server:
+        try:
+            planner = _load_planner(store)
+        except ValueError as error:
+            parser.error(str(error))
+        with WorkbenchServer(("127.0.0.1", args.port), planner, store) as server:
             print(f"musicCraft: http://{args.host}:{server.server_port}（远程模型）", flush=True)
             try:
                 server.serve_forever()
@@ -549,19 +576,29 @@ def main() -> None:
 
 
 def _load_planner(store: ProjectStore) -> RemotePlanner:
-    configured_max_tokens = os.getenv("DEEPSEEK_MAX_TOKENS")
+    from .remote_planner import DEFAULT_MAX_TOKENS, MAX_MAX_TOKENS, MIN_MAX_TOKENS
+
+    raw_max_tokens = os.getenv("DEEPSEEK_MAX_TOKENS")
+    max_tokens = DEFAULT_MAX_TOKENS
+    if raw_max_tokens is not None:
+        try:
+            max_tokens = int(raw_max_tokens)
+        except ValueError:
+            max_tokens = 0
+        if not MIN_MAX_TOKENS <= max_tokens <= MAX_MAX_TOKENS:
+            raise ValueError(f"DEEPSEEK_MAX_TOKENS 必须是 {MIN_MAX_TOKENS}–{MAX_MAX_TOKENS} 的整数。")
     saved = store.setting(REMOTE_MODEL_SETTING)
     if saved:
         try:
             config = json.loads(saved)
             # Keep the output budget in the deployment .env file, so it can be
             # changed without editing the browser settings or database.
-            if configured_max_tokens is not None:
-                config["max_tokens"] = int(configured_max_tokens)
+            if raw_max_tokens is not None and isinstance(config, dict):
+                config["max_tokens"] = max_tokens
             return RemotePlanner.from_config(config)
         except (ValueError, RecursionError):
             pass
     try:
-        return RemotePlanner.from_env()
+        return RemotePlanner.from_env(max_tokens=max_tokens)
     except ValueError:
-        return RemotePlanner.empty()
+        return RemotePlanner.empty(max_tokens=max_tokens)

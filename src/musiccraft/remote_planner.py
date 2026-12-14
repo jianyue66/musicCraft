@@ -79,6 +79,8 @@ def build_messages(text: str, current: dict | None, history: list[dict[str, str]
     user_message = {"role": "user", "content": text}
     remaining = limit - len(_json([system_message, user_message]))
     if remaining < 0:
+        if limit - remaining > MAX_CONTEXT_LIMIT:
+            raise ContextLimitExceeded("当前乐谱和本次指令超出助手的最大上下文。请缩短乐谱，或使用手动编辑。")
         raise ContextLimitExceeded("当前乐谱和本次指令超出上下文长度限制，请在远程模型设置中调高限制。")
     if rhyme_reference:
         extra = ("\nLocal 中华新韵 reference (tone numbers 1–4). These are candidates, not "
@@ -116,19 +118,19 @@ class RemotePlanner:
     max_tokens: int = DEFAULT_MAX_TOKENS
 
     @classmethod
-    def empty(cls) -> "RemotePlanner":
+    def empty(cls, *, max_tokens: int = DEFAULT_MAX_TOKENS) -> "RemotePlanner":
         """Create a planner that can be configured later from the web UI."""
-        return cls("", "")
+        return cls("", "", max_tokens=max_tokens)
 
     @classmethod
-    def from_env(cls) -> "RemotePlanner":
+    def from_env(cls, *, max_tokens: int) -> "RemotePlanner":
         return cls.from_config({
             "provider": "deepseek",
             "base_url": os.getenv("DEEPSEEK_BASE_URL", ""),
             "api_key": os.getenv("DEEPSEEK_API_KEY", ""),
             "model": os.getenv("DEEPSEEK_MODEL", "").strip() or cls.model,
             "timeout": os.getenv("DEEPSEEK_TIMEOUT_SECONDS", "20"),
-            "max_tokens": os.getenv("DEEPSEEK_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)),
+            "max_tokens": max_tokens,
         })
 
     @classmethod

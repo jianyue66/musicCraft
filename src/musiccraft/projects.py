@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -51,7 +52,24 @@ class ProjectStore:
         database = path or os.getenv("MUSICCRAFT_DB_PATH", "~/.local/share/musiccraft/projects.sqlite3")
         self.path = Path(database).expanduser()
         if str(self.path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path = self.path.resolve()
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                # Restrict the existing database and journals before SQLite opens them.
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+                    try:
+                        fd = os.open(f"{self.path}{suffix}", flags if suffix else flags | os.O_CREAT, 0o600)
+                    except FileNotFoundError:
+                        if not suffix:
+                            raise
+                        continue
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise ValueError("项目数据库和日志必须是普通文件。")
+                        os.fchmod(fd, 0o600)
+                    finally:
+                        os.close(fd)
         self.connection = sqlite3.connect(self.path, check_same_thread=False)
         self.write_lock = Lock()
         self.connection.row_factory = sqlite3.Row
@@ -155,16 +173,29 @@ class ProjectStore:
             raise ProjectNotFound("项目不存在或已被删除。")
 
     def detail(self, project_id: str) -> dict[str, Any] | None:
-        project = self.get(project_id)
-        if not project:
-            return None
-        versions = self.connection.execute("SELECT id, version_no, request, plan_json, score_json, created_at FROM versions WHERE project_id = ? ORDER BY version_no", (project_id,)).fetchall()
+        with self.write_lock:
+            project = self.get(project_id)
+            if not project:
+                return None
+            sessions = self.sessions(project_id)
+            versions = self.connection.execute("SELECT id, version_no, request, created_at FROM versions WHERE project_id = ? ORDER BY version_no", (project_id,)).fetchall()
+            latest = self.version(project_id, versions[-1]["version_no"]) if versions else None
         return {
             "project": asdict(project),
-            "sessions": [asdict(session) for session in self.sessions(project_id)],
-            "turns": self.turns(project_id, project_id),
-            "versions": [{**dict(row), "plan": json.loads(row["plan_json"]), "score": json.loads(row["score_json"])} for row in versions],
+            "sessions": [asdict(session) for session in sessions],
+            "versions": [dict(row) for row in versions],
+            "latest_version": latest,
         }
+
+    def version(self, project_id: str, version: int) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT version_no, plan_json, score_json FROM versions WHERE project_id = ? AND version_no = ?",
+            (project_id, version),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"version_no": row["version_no"], "plan": json.loads(row["plan_json"]),
+                "score": json.loads(row["score_json"])}
 
     def sessions(self, project_id: str) -> list[Session]:
         rows = self.connection.execute(

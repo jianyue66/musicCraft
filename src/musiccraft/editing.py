@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 from dataclasses import asdict
 
-from .midi import PITCHED_CHANNELS, arrange
+from .midi import PITCHED_CHANNELS, PPQ, arrange
 from .planner import KEY_SIGNATURES, METERS, STYLES, TRACK_ROLES, MusicPlan
 from .voice import validate_vocal
 
@@ -112,6 +112,9 @@ def validate_plan(candidate: dict, *, editable: bool = False) -> None:
         raise EditError("拍号无效。")
     if candidate.get("style") not in STYLES:
         raise EditError("风格无效。")
+    warnings = candidate.get("warnings", [])
+    if not isinstance(warnings, list) or any(not isinstance(warning, str) for warning in warnings):
+        raise EditError("乐谱提示无效。")
     tracks = candidate.get("tracks")
     if (
         not isinstance(tracks, list) or (not editable and not tracks)
@@ -124,7 +127,12 @@ def validate_plan(candidate: dict, *, editable: bool = False) -> None:
         raise EditError("音轨列表无效。")
 
 
-def validate_tracks(plan: dict, score: dict) -> None:
+def validate_score(plan: dict, score: dict) -> None:
+    if type(score.get("ppq")) is not int or score["ppq"] != PPQ:
+        raise EditError(f"乐谱每拍刻度数必须是 {PPQ}。")
+    length = score_length(plan, PPQ)
+    if type(score.get("length_ticks")) is not int or score["length_ticks"] != length:
+        raise EditError("乐谱长度与编曲计划不一致。")
     tracks = score.get("tracks")
     if not isinstance(tracks, list) or any(not isinstance(track, dict) for track in tracks):
         raise EditError("音轨数据无效。")
@@ -137,6 +145,17 @@ def validate_tracks(plan: dict, score: dict) -> None:
         instrument = track.get("instrument")
         if (track["role"] if instrument is None else instrument) not in (*TRACK_ROLES, "vocal"):
             raise EditError("乐器无效。")
+        notes = track.get("notes")
+        if not isinstance(notes, list) or len(notes) > MAX_NOTES_PER_TRACK:
+            raise EditError(f"每轨最多支持 {MAX_NOTES_PER_TRACK} 个音符。")
+        ids = set()
+        for note in notes:
+            if not isinstance(note, dict):
+                raise EditError("音符数据无效。")
+            _validate_note(note, limit_duration=False)
+            if note["id"] in ids or note["tick"] + note["duration"] > length:
+                raise EditError("音符 ID 重复，或音符超出工程长度。")
+            ids.add(note["id"])
         if instrument == "vocal":
             validate_vocal(track)
         if type(track.get("muted", False)) is not bool:

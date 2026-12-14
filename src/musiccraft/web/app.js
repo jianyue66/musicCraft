@@ -25,6 +25,7 @@ let playback;
 let playheadTick = 0;
 let timelineDrag;
 let projectLoad = 0;
+let versionLoad = 0;
 let conversationLoad = 0;
 let sessions = [];
 let sessionId;
@@ -45,6 +46,10 @@ const remoteDefaults = {
 };
 let remoteConfig;
 let remoteSettingsRequest;
+
+function confirmDiscardEdits() {
+  return !current?.dirty || window.confirm("当前乐谱有未保存的修改。放弃修改并继续？");
+}
 
 async function request(path, options = {}) {
   const response = await fetch(path, options);
@@ -82,7 +87,6 @@ async function loadProjects(selected, options) {
     button.dataset.projectId = item.id;
     button.textContent = item.title; button.title = item.title;
     button.onclick = () => {
-      selectTab("editor");
       openProject(item.id).catch((error) => { byId("status").textContent = error.message; });
     };
     return button;
@@ -92,26 +96,31 @@ async function loadProjects(selected, options) {
 }
 async function createProject() {
   const title = window.prompt("项目名称", "我的 MIDI 项目");
-  if (title === null) return;
-  selectTab("editor");
+  if (title === null || !confirmDiscardEdits()) return;
+  const discard = { draft: current, revision: current?.editRevision };
   const result = await post("/api/projects", { title });
-  await loadProjects(result.project.id);
+  await loadProjects(result.project.id, { discard });
 }
 async function importMidi(file) {
+  const discard = { draft: current, revision: current?.editRevision };
   const title = file.name.replace(/\.midi?$/i, "").trim().slice(0, 100);
   const params = new URLSearchParams({ title });
   const { project: imported } = await request(`/api/projects/import-midi?${params}`, {
     method: "POST", headers: { "Content-Type": "audio/midi" }, body: file,
   });
-  await loadProjects(imported.id);
+  await loadProjects(imported.id, { discard });
   if (projectId === imported.id) {
     selectTab("editor");
     byId("status").textContent = "已导入 MIDI · 版本 1";
   }
 }
-async function openProject(id, { preserveDraft = false } = {}) {
-  const load = ++projectLoad;
+async function openProject(id, { preserveDraft = false, discard } = {}) {
   const sameProject = projectId === id;
+  const revision = current?.editRevision;
+  const discardConfirmed = discard?.draft === current && discard?.revision === revision;
+  if (!(preserveDraft && sameProject) && !discardConfirmed && !confirmDiscardEdits()) return;
+  const load = ++projectLoad;
+  const versionRequest = ++versionLoad;
   byId("project-list").querySelectorAll(".project-item").forEach((button) => {
     button.classList.toggle("active", button.dataset.projectId === id);
   });
@@ -146,9 +155,13 @@ async function openProject(id, { preserveDraft = false } = {}) {
   sessionId = sessions.find((session) => session.id === selected)?.id ?? sessions[0]?.id;
   renderSessions();
   byId("versions").replaceChildren(...[...detail.versions].reverse().map(versionRow));
-  if (!(preserveDraft && sameProject && current?.dirty)) {
-    if (detail.versions.length) showVersion(detail.versions.at(-1));
-    else clearEditor();
+  if (versionRequest === versionLoad && !(sameProject && current?.dirty && (preserveDraft || current.editRevision !== revision))) {
+    try {
+      if (detail.latest_version) showVersion(detail.latest_version);
+      else clearEditor();
+    } catch (error) {
+      byId("status").textContent = error.message;
+    }
   }
   renderDetails(detail);
   if (!byId("project-tabs").hidden) selectTab("editor");
@@ -222,6 +235,9 @@ function showRemoteModelConfig(config) {
   byId("remote-model").value = config.model;
   byId("remote-timeout").value = config.timeout;
   byId("remote-max-tokens").value = config.max_tokens;
+  byId("remote-max-tokens").disabled = config.max_tokens_locked;
+  byId("remote-max-tokens-hint").textContent = config.max_tokens_locked
+    ? "此值由环境变量 DEEPSEEK_MAX_TOKENS 设置。" : "限制模型单次生成的最大输出长度。";
   byId("remote-context-limit").value = config.context_limit;
   byId("remote-api-key").value = "";
   byId("remote-connection-status").textContent = config.api_key_configured ? "已配置" : "未配置";
@@ -264,7 +280,19 @@ function applyRemoteDefaults() {
 function versionRow(version) {
   const item = document.createElement("div"); item.className = "version";
   const title = document.createElement("div"); title.className = "version-request"; title.textContent = `版本 ${version.version_no} · ${version.request}`;
-  const view = document.createElement("button"); view.className = "secondary"; view.textContent = "打开"; view.onclick = () => { selectTab("editor"); showVersion(version); };
+  const view = document.createElement("button"); view.className = "secondary"; view.textContent = "打开";
+  view.onclick = async () => {
+    const id = projectId;
+    const load = ++versionLoad;
+    try {
+      const saved = await request(`/api/projects/${id}/versions/${version.version_no}`);
+      if (load !== versionLoad || !confirmDiscardEdits()) return;
+      selectTab("editor");
+      showVersion(saved);
+    } catch (error) {
+      if (load === versionLoad) byId("status").textContent = error.message;
+    }
+  };
   item.append(title, view); return item;
 }
 function renderDetails(detail) {
@@ -291,16 +319,34 @@ function clearEditor() {
   renderTrackControls();
 }
 function showVersion(version) {
+  if (version.score.ppq !== 480 || version.score.length_ticks !== ticksPerBar(version.plan.meter, 480) * version.plan.bars) {
+    throw new Error("此版本的乐谱刻度或长度无效，请打开其他版本。");
+  }
   stopPlayback();
   resetNoteSelection();
   current = { plan: structuredClone(version.plan), score: structuredClone(version.score), version: version.version_no, dirty: false, trackRole: version.score.tracks[0]?.role };
   resetTimeline();
-  const download = byId("download");
-  download.href = `/api/projects/${projectId}/versions/${version.version_no}/midi`;
-  download.download = midiFilename(version.version_no);
-  download.removeAttribute("aria-disabled");
+  setDownloadVersion(version.version_no, version.score);
   renderScore();
   revealTrack();
+}
+
+function setDownloadVersion(version, score) {
+  const download = byId("download");
+  download.href = `/api/projects/${projectId}/versions/${version}/midi`;
+  download.download = midiFilename(version);
+  download.removeAttribute("aria-disabled");
+  const overlaps = score.tracks.some((track) => {
+    const ends = new Map();
+    return [...track.notes].sort((a, b) => a.tick - b.tick).some((note) => {
+      if (note.tick < (ends.get(note.pitch) ?? 0)) return true;
+      ends.set(note.pitch, note.tick + note.duration);
+      return false;
+    });
+  });
+  download.onclick = overlaps ? (event) => {
+    if (!window.confirm("此版本有同轨、同音高的重叠音符。MIDI 不能可靠保留各自的时长。仍要下载吗？")) event.preventDefault();
+  } : null;
 }
 function renderScore() {
   if (!current) return;
@@ -541,6 +587,7 @@ function updateSaveButton() {
 
 function markScoreDirty() {
   current.dirty = true;
+  current.editRevision = (current.editRevision ?? 0) + 1;
   updateSaveButton();
   byId("status").textContent = "有未保存的手动修改";
 }
@@ -713,6 +760,10 @@ async function previewPitch(pitch) {
 byId("piano-roll").ondblclick = (event) => {
   const track = getSelectedTrack();
   if (!track || event.target.closest(".note")) return;
+  if (track.notes.length >= 4096) {
+    byId("status").textContent = "每轨最多支持 4096 个音符。";
+    return;
+  }
   const { ppq, length_ticks: length } = current.score;
   const step = ppq / 2;
   const rect = byId("piano-roll").getBoundingClientRect();
@@ -785,7 +836,7 @@ function setNoteProperties(track, note) {
       if (field === "pitch") note.pitch = Math.max(0, Math.min(127, note.pitch));
       if (field === "duration") note.duration = Math.max(1, Math.min(current.score.length_ticks - note.tick, note.duration));
       if (field === "velocity") note.velocity = Math.max(1, Math.min(127, note.velocity));
-      current.dirty = true;
+      markScoreDirty();
       renderScore();
       setNoteProperties(track, note);
       byId("status").textContent = "有未保存的手动修改";
@@ -863,7 +914,7 @@ function inspectNote(track, note, element) {
   document.querySelectorAll(".note.selected").forEach((item) => item.classList.remove("selected")); element.classList.add("selected");
   const inspector = byId("note-inspector"); inspector.replaceChildren(); const label = document.createElement("strong"); label.textContent = note.id;
   setNoteProperties(track, note);
-  const remove = document.createElement("button"); remove.className = "secondary"; remove.textContent = "删除"; remove.onclick = () => { track.notes = track.notes.filter((item) => item !== note); current.dirty = true; resetNoteSelection(); renderScore(); inspector.textContent = "音符已删除，保存后生效"; }; inspector.append(label, remove);
+  const remove = document.createElement("button"); remove.className = "secondary"; remove.textContent = "删除"; remove.onclick = () => { track.notes = track.notes.filter((item) => item !== note); markScoreDirty(); resetNoteSelection(); renderScore(); inspector.textContent = "音符已删除，保存后生效"; }; inspector.append(label, remove);
 }
 function selectTab(name) {
   const utilityPages = { settings: "remote-model-settings", voices: "voice-library-settings", rhyme: "rhyme-settings" };
@@ -886,9 +937,7 @@ byId("midi-file").onchange = async (event) => {
   const input = event.target;
   const file = input.files[0];
   input.value = "";
-  if (!file) return;
-  if (current?.dirty && !window.confirm("当前乐谱有未保存的修改。继续导入并切换到新项目？")) return;
-  selectTab("editor");
+  if (!file || !confirmDiscardEdits()) return;
   const button = byId("import-midi");
   const status = byId("status");
   button.disabled = true;
@@ -936,6 +985,7 @@ byId("delete-project").onclick = async () => {
     await request(`/api/projects/${id}`, { method: "DELETE" });
     for (const session of projectSessions) drafts.delete(session.id);
     if (projectId === id) {
+      clearEditor();
       await openProject();
       if (!byId("project-tabs").hidden) selectTab("editor");
     }
@@ -990,13 +1040,21 @@ byId("remote-model-form").onsubmit = async (event) => {
 byId("save-project").onclick = async () => {
   if (!current?.dirty || savingScore || deletingProject) return;
   const id = projectId;
+  const draft = current;
+  const revision = draft.editRevision;
+  const savedScore = structuredClone(draft.score);
   savingScore = true;
   updateSaveButton();
   try {
-    const result = await post(`/api/projects/${id}/manual`, { plan: current.plan, score: current.score });
-    if (projectId !== id || deletingProject) return;
-    await openProject(id);
-    if (projectId === id) byId("status").textContent = `已保存版本 ${result.version}`;
+    const result = await post(`/api/projects/${id}/manual`, { plan: draft.plan, score: savedScore });
+    if (projectId !== id || deletingProject || current !== draft) return;
+    await openProject(id, { preserveDraft: true });
+    if (projectId !== id || current !== draft || deletingProject) return;
+    current.version = result.version;
+    current.dirty = current.editRevision !== revision;
+    clearTimelineRange();
+    setDownloadVersion(result.version, savedScore);
+    byId("status").textContent = current.dirty ? "有未保存的手动修改" : `已保存版本 ${result.version}`;
   } catch (error) {
     if (projectId === id) byId("status").textContent = `保存失败：${error.message}`;
   } finally {
@@ -1350,6 +1408,7 @@ function stopPlayback(text = "") {
   if (playback) {
     const state = playback;
     playback = null;
+    state.controller.abort();
     cancelAnimationFrame(state.frame);
     if (state.startTime !== undefined) setPlayhead(playbackTick(state));
     state.context.close().catch(() => {});
@@ -1438,7 +1497,7 @@ async function startPlayback() {
   try {
     const context = new Audio();
     const secondsPerTick = 60 / plan.tempo / score.ppq;
-    state = playback = { context, startTick, secondsPerTick };
+    state = playback = { context, startTick, secondsPerTick, controller: new AbortController() };
     byId("play").disabled = true;
     byId("stop").disabled = false;
     status.textContent = "正在准备试听…";
@@ -1449,12 +1508,22 @@ async function startPlayback() {
     master.connect(context.destination);
     const noise = score.tracks.some((track) => instrumentByTrack(track) === "drums") ? drumNoise(context) : null;
     const vocalSamples = new Map();
+    const manifests = new Map();
     for (const track of score.tracks) {
-      if (track.muted || !isVocalTrack(track)) continue;
+      if (track.muted || !isVocalTrack(track) || !track.notes.some((note) => note.tick + note.duration > startTick)) continue;
       const manifest = await voiceManifest(track.voice_bank);
+      if (playback !== state) return;
       if (!manifest) throw new Error(`人声轨「${track.name}」没有可用音源`);
-      const aliases = new Set(track.notes.map((note) => voiceSampleAlias(manifest, note.vocal?.lyric)).filter(Boolean));
-      for (const alias of aliases) vocalSamples.set(`${track.voice_bank}:${alias}`, await loadVoiceSample(context, manifest, alias));
+      manifests.set(track.voice_bank, manifest);
+      for (const note of track.notes) {
+        if (note.tick + note.duration <= startTick) continue;
+        const alias = voiceSampleAlias(manifest, note.vocal?.lyric);
+        const key = `${track.voice_bank}:${alias}`;
+        if (alias === null || vocalSamples.has(key)) continue;
+        const sample = await loadVoiceSample(context, manifest, alias, state.controller.signal);
+        if (playback !== state) return;
+        vocalSamples.set(key, sample);
+      }
     }
     const startTime = state.startTime = context.currentTime + .08;
     for (const track of score.tracks) {
@@ -1466,8 +1535,9 @@ async function startPlayback() {
         const start = startTime + (noteStart - startTick) * secondsPerTick;
         const duration = (endTick - noteStart) * secondsPerTick;
         if (isVocalTrack(track)) {
-          const manifest = await voiceManifest(track.voice_bank);
+          const manifest = manifests.get(track.voice_bank);
           const alias = voiceSampleAlias(manifest, note.vocal?.lyric);
+          if (alias === null) continue;
           const sample = vocalSamples.get(`${track.voice_bank}:${alias}`);
           if (sample) scheduleVocal(context, master, track, note, sample, start, (noteStart - note.tick) * secondsPerTick, duration);
         } else {

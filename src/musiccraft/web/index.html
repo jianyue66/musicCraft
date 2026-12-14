@@ -139,7 +139,7 @@
               <label>请求超时（秒） <input id="remote-timeout" type="number" step="any" value="20" required></label>
               <label>最大输出 Token 数
                 <input id="remote-max-tokens" type="number" min="256" max="131072" step="1" value="8192" required>
-                <small class="field-hint">限制模型单次生成的最大输出长度。</small>
+                <small class="field-hint" id="remote-max-tokens-hint">限制模型单次生成的最大输出长度。</small>
               </label>
               <label>上下文长度限制（字符）
                 <input id="remote-context-limit" type="number" min="4096" max="2000000" step="1" value="128000" required>
