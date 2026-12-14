@@ -51,6 +51,11 @@ function confirmDiscardEdits() {
   return !current?.dirty || window.confirm("当前乐谱有未保存的修改。放弃修改并继续？");
 }
 
+function warnUnsavedEdits(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
 async function request(path, options = {}) {
   const response = await fetch(path, options);
   let body;
@@ -63,7 +68,11 @@ async function request(path, options = {}) {
     if (response.ok) throw error;
     throw new Error(`请求失败（HTTP ${response.status}）。`);
   }
-  if (!response.ok) throw new Error(body?.error || `请求失败（HTTP ${response.status}）。`);
+  if (!response.ok) {
+    const error = new Error(body?.error || `请求失败（HTTP ${response.status}）。`);
+    if (response.status === 409) error.latestVersion = body?.latest_version;
+    throw error;
+  }
   return body;
 }
 function post(path, body) { return request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
@@ -583,6 +592,8 @@ function renderTrackPlaceholder(text) {
 
 function updateSaveButton() {
   byId("save-project").disabled = !current?.dirty || savingScore || deletingProject;
+  if (current?.dirty) window.addEventListener("beforeunload", warnUnsavedEdits);
+  else window.removeEventListener("beforeunload", warnUnsavedEdits);
 }
 
 function markScoreDirty() {
@@ -1043,18 +1054,34 @@ byId("save-project").onclick = async () => {
   const draft = current;
   const revision = draft.editRevision;
   const savedScore = structuredClone(draft.score);
+  const payload = { plan: structuredClone(draft.plan), score: savedScore, expected_version: draft.version ?? 0 };
   savingScore = true;
   updateSaveButton();
   try {
-    const result = await post(`/api/projects/${id}/manual`, { plan: draft.plan, score: savedScore });
+    const path = `/api/projects/${id}/manual`;
+    let result;
+    try {
+      result = await post(path, payload);
+    } catch (error) {
+      if (!Number.isInteger(error.latestVersion) || projectId !== id || current !== draft ||
+          deletingProject || draft.editRevision !== revision ||
+          !window.confirm(`项目最新是版本 ${error.latestVersion}。把当前草稿另存为新的最新版本？这不会合并其他版本的修改。`)) throw error;
+      result = await post(path, { ...payload, expected_version: error.latestVersion });
+    }
     if (projectId !== id || deletingProject || current !== draft) return;
-    await openProject(id, { preserveDraft: true });
-    if (projectId !== id || current !== draft || deletingProject) return;
     current.version = result.version;
     current.dirty = current.editRevision !== revision;
     clearTimelineRange();
     setDownloadVersion(result.version, savedScore);
-    byId("status").textContent = current.dirty ? "有未保存的手动修改" : `已保存版本 ${result.version}`;
+    updateSaveButton();
+    try {
+      await openProject(id, { preserveDraft: true });
+    } catch (error) {
+      if (projectId === id) byId("status").textContent = `已保存版本 ${result.version}，但刷新失败：${error.message}`;
+      return;
+    }
+    if (projectId !== id || deletingProject) return;
+    byId("status").textContent = current?.dirty ? "有未保存的手动修改" : `已保存版本 ${result.version}`;
   } catch (error) {
     if (projectId === id) byId("status").textContent = `保存失败：${error.message}`;
   } finally {
@@ -1128,7 +1155,7 @@ byId("composer").onsubmit = async (event) => {
   updateChatControls();
   status.textContent = "助手正在处理…";
   try {
-    const payload = { text, session_id: selected };
+    const payload = { text, session_id: selected, version: current?.version ?? 0 };
     if (selectedRange) {
       const [start_tick, end_tick] = selectedRange;
       payload.timeline_range = { start_tick, end_tick, version: current.version };
@@ -1509,6 +1536,7 @@ async function startPlayback() {
     const noise = score.tracks.some((track) => instrumentByTrack(track) === "drums") ? drumNoise(context) : null;
     const vocalSamples = new Map();
     const manifests = new Map();
+    let missingAlias;
     for (const track of score.tracks) {
       if (track.muted || !isVocalTrack(track) || !track.notes.some((note) => note.tick + note.duration > startTick)) continue;
       const manifest = await voiceManifest(track.voice_bank);
@@ -1518,8 +1546,12 @@ async function startPlayback() {
       for (const note of track.notes) {
         if (note.tick + note.duration <= startTick) continue;
         const alias = voiceSampleAlias(manifest, note.vocal?.lyric);
+        if (alias === null) {
+          missingAlias ??= `找不到人声音素「${note.vocal?.lyric || "默认音素"}」（${track.name}）`;
+          continue;
+        }
         const key = `${track.voice_bank}:${alias}`;
-        if (alias === null || vocalSamples.has(key)) continue;
+        if (vocalSamples.has(key)) continue;
         const sample = await loadVoiceSample(context, manifest, alias, state.controller.signal);
         if (playback !== state) return;
         vocalSamples.set(key, sample);
@@ -1545,12 +1577,12 @@ async function startPlayback() {
         }
       }
     }
-    status.textContent = "正在试听";
+    status.textContent = missingAlias ? `正在试听 · ${missingAlias}` : "正在试听";
     const animate = () => {
       if (playback !== state) return;
       const tick = playbackTick(state);
       if (tick >= score.length_ticks) {
-        stopPlayback("试听结束");
+        stopPlayback(missingAlias ? `试听结束 · ${missingAlias}` : "试听结束");
         setPlayhead(startTick);
         revealPlayhead();
         return;

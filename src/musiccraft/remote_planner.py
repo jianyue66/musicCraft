@@ -8,7 +8,8 @@ from math import isfinite
 
 import httpx
 
-from .planner import KEY_SIGNATURES, STYLES, TRACK_ROLES
+from .midi import PPQ
+from .planner import KEY_SIGNATURES, METERS, STYLES, TRACK_ROLES
 from .rhyme import RhymeBook, data_dir
 
 EXAMPLE = {"type": "edit", "operations": [{"type": "update_note", "track": "melody", "note_id": "melody-1", "changes": {"pitch": 64}}]}
@@ -25,7 +26,7 @@ PLAN_OPTIONS = f"Valid keys: {json.dumps(KEY_SIGNATURES)}; styles: {json.dumps(S
 QUESTION_RULE = 'If clarification is needed, return {"type":"question","question":"..."} in the user\'s language. Use the conversation to interpret short answers.'
 GENERATE_PROMPT = f"""Generate a score in this format:
 {{"type":"generate","plan":{{"tempo":90,"key":"C","mode":"major","meter":[4,4],"bars":8,"style":"pop","tracks":["piano","bass","melody","drums"]}},"seed_melody":[{{"degree":0,"tick":0,"duration":240}},{{"degree":2,"tick":240,"duration":240}}]}}
-Use only the shown fields. Tempo: integer 40–220; bars: integer 1–32; mode: major or minor; meter: [3,4], [4,4], or [6,8]. Use 2–16 seed notes (normally 8), with integer degree -14..14, tick >= 0, duration 1..3840.
+Use only the shown fields. Tempo: integer 40–220; bars: integer 1–32; mode: major or minor; meter: [3,4], [4,4], or [6,8]. Use 2–16 seed notes (normally 8), with integer degree -14..14 and duration 1..3840. The seed repeats every bar. All seed ticks must be within the first bar (0–1919 for 4/4, 0–1439 for 3/4 or 6/8, at 480 ticks per quarter note).
 {PLAN_OPTIONS}
 {QUESTION_RULE}"""
 EDIT_PROMPT = f"""For this score, return {{"type":"edit","operations":[...]}}. Use only these operations:
@@ -206,6 +207,7 @@ class RemotePlanner:
                 },
                 timeout=self.timeout,
                 follow_redirects=False,
+                trust_env=self.endpoint.startswith("https://"),
             )
             response.raise_for_status()
         except httpx.TimeoutException:
@@ -229,10 +231,6 @@ class RemotePlanner:
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as error:
             raise RemotePlannerError(f"远程模型返回了无效的 MusicPlan（{error}）。请检查模型是否按要求返回 JSON。") from None
 
-# Keep the original import available for callers using the DeepSeek defaults.
-DeepSeekPlanner = RemotePlanner
-
-
 def _endpoint(base_url: str) -> str:
     base_url = base_url.strip()
     try:
@@ -243,6 +241,8 @@ def _endpoint(base_url: str) -> str:
             or "?" in base_url or "#" in base_url or "%" in url.raw_host.decode()
             or (url.port is not None and not 0 < url.port <= 65535)):
         raise ValueError("Base URL 必须是不含凭据、查询参数或片段的 HTTP(S) 地址。")
+    if url.scheme == "http" and url.host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("远程模型 Base URL 必须使用 HTTPS；只有本机回环地址可以使用 HTTP。")
     endpoint = str(url).rstrip("/")
     if not endpoint.endswith(COMPLETIONS_PATH):
         endpoint += COMPLETIONS_PATH
@@ -278,8 +278,12 @@ def _validate_response(value: object) -> dict:
             raise ValueError("invalid generation plan")
         if "title" in plan and (not isinstance(plan["title"], str) or len(plan["title"]) > 100):
             raise ValueError("invalid generation title")
+        meter = plan["meter"]
+        if not isinstance(meter, list) or tuple(meter) not in METERS or any(type(value) is not int for value in meter):
+            raise ValueError("invalid generation meter")
+        bar_ticks = meter[0] * PPQ * 4 // meter[1]
         for note in value["seed_melody"]:
-            if not isinstance(note, dict) or type(note.get("degree")) is not int or not -14 <= note["degree"] <= 14 or type(note.get("tick")) is not int or note["tick"] < 0 or type(note.get("duration")) is not int or not 1 <= note["duration"] <= 3840:
+            if not isinstance(note, dict) or type(note.get("degree")) is not int or not -14 <= note["degree"] <= 14 or type(note.get("tick")) is not int or not 0 <= note["tick"] < bar_ticks or type(note.get("duration")) is not int or not 1 <= note["duration"] <= 3840:
                 raise ValueError("invalid seed melody")
         return value
     operations = value.get("operations")

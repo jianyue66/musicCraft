@@ -42,10 +42,12 @@ class RhymeBook:
     def check(self, text):
         lines = [line for line in (part.strip() for part in re.split(r"[\r\n。！？；，,.!?;]+", text)) if HAN.search(line)]
         endings = []
+        groups_by_char = {}
         for line in lines:
             char = HAN.findall(line)[-1]
-            groups = {entry["rhyme_id"] for entry in self.entries(char=char)}
-            endings.append({"line": line, "char": char, "rhyme_ids": sorted(groups)})
+            if char not in groups_by_char:
+                groups_by_char[char] = sorted({entry["rhyme_id"] for entry in self.entries(char=char)})
+            endings.append({"line": line, "char": char, "rhyme_ids": groups_by_char[char]})
         shared = set.intersection(*(set(item["rhyme_ids"]) for item in endings)) if len(endings) >= 2 else set()
         return {"endings": endings, "common_rhyme_ids": sorted(shared)}
 

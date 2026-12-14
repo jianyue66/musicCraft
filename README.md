@@ -10,7 +10,7 @@ uv run --locked musiccraft
 
 打开 <http://127.0.0.1:8000>。工作台是单人应用，只监听本机。如果服务运行在远程服务器，可用 `ssh -L 8000:127.0.0.1:8000 用户@服务器` 转发，再打开本机地址。端口冲突时可在启动命令末尾加 `--port 8080`。
 
-在侧栏点击 **远程模型**，选择 DeepSeek、GLM 或 OpenAI，填写 API Key 并保存。页面会提供默认地址和模型 ID，也可以改成服务商提供的值。Base URL 可以是 API 根地址，也可以是完整的 `/chat/completions` 地址。模型和网关需支持 Chat Completions 的 JSON 模式。
+在侧栏点击 **远程模型**，选择 DeepSeek、GLM 或 OpenAI，填写 API Key 并保存。页面会提供默认地址和模型 ID，也可以改成服务商提供的值。Base URL 可以是 API 根地址，也可以是完整的 `/chat/completions` 地址。远程地址必须用 HTTPS；本机回环地址可用 HTTP。模型和网关需支持 Chat Completions 的 JSON 模式。
 
 配置即时生效，并保存到本地项目数据库。配置接口不会返回 API Key；数据库中仍保存密钥，请勿公开分享数据库文件。更换 API 格式或 Base URL 时，需要输入对应的密钥。设置了 `DEEPSEEK_MAX_TOKENS` 时，网页会显示该值，但不能覆盖它。
 
@@ -38,7 +38,7 @@ uv run --locked musiccraft
 
 如要删除项目，打开 **项目详情 → 删除项目** 并确认。删除会同时移除该项目的所有 MIDI 版本、会话和聊天记录，且无法撤销。
 
-每次消息都会把项目最新保存的 `MusicPlan`、`MusicScore` 和所选会话的历史发给远程模型。项目、会话、对话和 MIDI 版本保存到 SQLite，默认路径为 `~/.local/share/musiccraft/projects.sqlite3`，可以通过 `MUSICCRAFT_DB_PATH` 修改。
+每次消息都会把项目最新保存的 `MusicPlan`、`MusicScore` 和所选会话的历史发给远程模型。网页打开旧版本时，请先切换到最新版本再使用助手。项目、会话、对话和 MIDI 版本保存到 SQLite，默认路径为 `~/.local/share/musiccraft/projects.sqlite3`，可以通过 `MUSICCRAFT_DB_PATH` 修改。
 
 新项目首次生成时，模型返回受约束的结构化 `MusicPlan` 和 `seed_melody`。`seed_melody` 只描述核心音高轮廓、起点和时值，服务端会将它与和弦、贝斯、鼓和风格模板结合，展开为完整 `MusicScore`，再写入 MIDI。已有项目继续使用受约束的编辑操作：更新计划、修改音符、删除音符、插入音符或移调。服务端会校验结果后保存新版本。模型也可以返回一个反问；反问会保存到对话记录，用户直接在同一个输入框回答即可继续。
 
@@ -79,7 +79,7 @@ MIDI 编辑器左侧的轨道编辑栏位于轨道卡片上方。左右拖动轨
                                   └→ Web Audio 试听
 ```
 
-试听与导出使用同一份 `MusicScore` 音符数据。`GET /api/projects/:id` 返回会话列表、版本摘要和最新乐谱（`latest_version`）；旧乐谱通过 `GET /api/projects/:id/versions/:version` 读取。`POST /api/projects/:id/sessions` 创建会话，`GET` / `PUT /api/projects/:id/sessions/:session_id` 读取或重命名。`POST /api/projects/:id/messages` 接收 `text` 和可选的 `session_id`，未指定时使用默认会话。保存和生成接口不返回 MIDI 文件；下载接口为 `GET /api/projects/:id/versions/:version/midi`。
+试听与导出使用同一份 `MusicScore` 音符数据。`GET /api/projects/:id` 返回会话列表、版本摘要和最新乐谱（`latest_version`）；旧乐谱通过 `GET /api/projects/:id/versions/:version` 读取。`POST /api/projects/:id/sessions` 创建会话，`GET` / `PUT /api/projects/:id/sessions/:session_id` 读取或重命名。`POST /api/projects/:id/messages` 接收 `text`、可选的 `session_id`（默认使用默认会话），以及可选的 `version`（要求 AI 使用这一版本；无已保存版本时传 `0`）。手动保存 `POST /api/projects/:id/manual` 需要在 `plan`、`score` 之外传入 `expected_version`；首次保存传 `0`，版本不符时返回 HTTP 409 和 `latest_version`。保存和生成接口不返回 MIDI 文件；下载接口为 `GET /api/projects/:id/versions/:version/midi`。
 
 ## 测试
 

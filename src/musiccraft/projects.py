@@ -43,6 +43,12 @@ class ConversationChanged(ValueError):
     """The model response was based on an outdated conversation or score."""
 
 
+class ScoreVersionChanged(ValueError):
+    def __init__(self, latest_version: int) -> None:
+        super().__init__(f"乐谱已更新至版本 {latest_version}，当前草稿未保存。")
+        self.latest_version = latest_version
+
+
 class ProjectNotFound(LookupError):
     """The project no longer exists when a write is attempted."""
 
@@ -273,7 +279,8 @@ class ProjectStore:
             self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
 
     def save_version(self, project_id: str, request: str, plan: dict, score: dict, midi: bytes, *,
-                     session_id: str | None = None, expected: ConversationRevision | None = None) -> int:
+                     session_id: str | None = None, expected: ConversationRevision | None = None,
+                     expected_version: int | None = None) -> int:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -282,6 +289,8 @@ class ProjectStore:
                 self._check_revision(project_id, session_id, expected)
             row = self.connection.execute("SELECT COALESCE(MAX(version_no), 0) + 1 AS next FROM versions WHERE project_id = ?", (project_id,)).fetchone()
             version = int(row["next"])
+            if expected_version is not None and expected_version != version - 1:
+                raise ScoreVersionChanged(version - 1)
             if session_id is not None:
                 reply = json.dumps({"version": version, "plan": plan}, ensure_ascii=False, separators=(",", ":"))
                 self._append_exchange(project_id, session_id, request, reply, now)

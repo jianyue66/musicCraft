@@ -107,10 +107,12 @@ def arrange(plan: MusicPlan, seed_melody: list[dict] | None = None) -> MusicScor
         lead_roles = [role for role in ("melody", "violin", "flute") if role in tracks]
         if seed_melody:
             for index, seed in enumerate(seed_melody):
-                tick = start + seed["tick"] % bar_ticks
+                duration = min(seed["duration"], bar_ticks - seed["tick"])
+                last_grid = (bar_ticks - duration) // eighth_ticks
+                tick = start + min(round(seed["tick"] / eighth_ticks), last_grid) * eighth_ticks
                 pitch = 60 + root + scale[seed["degree"] % 7] + 12 * (seed["degree"] // 7)
                 for voice, role in enumerate(lead_roles):
-                    add(role, pitch + 12 * voice, tick, min(seed["duration"], bar_ticks - (tick - start)), 79 - voice * 8 if index == 0 else 67 - voice * 8)
+                    add(role, pitch + 12 * voice, tick, duration, 79 - voice * 8 if index == 0 else 67 - voice * 8)
         else:
             motif = (0, 1, 2, 1) if bar % 2 == 0 else (2, 1, 0, -1)
             for beat in range(pulse_count):

@@ -14,7 +14,7 @@ from threading import Lock
 from urllib.parse import parse_qs, quote, urlsplit
 
 from .midi import arrange, encode_midi
-from .projects import ConversationChanged, ProjectNotFound, ProjectStore
+from .projects import ConversationChanged, ProjectNotFound, ProjectStore, ScoreVersionChanged
 from .editing import MAX_OPERATIONS, EditError, apply_edits, validate_plan, validate_score
 from .midi import MusicScore
 from .midi_import import decode_midi
@@ -246,15 +246,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(payload, dict) or not isinstance(payload.get("plan"), dict) or not isinstance(payload.get("score"), dict):
                 self.send_json(400, {"error": "手动编辑数据无效。"}); return
+            expected_version = payload.get("expected_version")
+            if type(expected_version) is not int or expected_version < 0:
+                self.send_json(400, {"error": "保存时必须提供当前乐谱版本号；未保存过的项目使用 0。"})
+                return
             try:
                 validate_plan(payload["plan"], editable=True)
                 validate_score(payload["plan"], payload["score"])
                 plan = _plan_from_dict(payload["plan"])
                 score = _score_from_dict(payload["score"])
                 midi = encode_midi(plan, score)
-                version = self.server.store.save_version(project_id, "用户手动编辑 MIDI", payload["plan"], payload["score"], midi)
+                version = self.server.store.save_version(project_id, "用户手动编辑 MIDI", payload["plan"], payload["score"], midi,
+                                                         expected_version=expected_version)
             except ProjectNotFound as error:
                 self.send_json(404, {"error": str(error)})
+                return
+            except ScoreVersionChanged as error:
+                self.send_json(409, {"error": str(error), "latest_version": error.latest_version})
                 return
             except (ValueError, KeyError, TypeError) as error:
                 self.send_json(422, {"error": f"手动编辑数据未通过校验：{error}"}); return
@@ -282,6 +290,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Even the shortest serialized message occupies more than 25 characters.
         current, history, revision = self.server.store.context(project_id, session_id, planner.context_limit // 25)
+        if "version" in payload:
+            version = payload["version"]
+            if type(version) is not int or version < 0:
+                self.send_json(400, {"error": "乐谱版本号无效。"})
+                return
+            if version != revision.version:
+                self.send_json(409, {"error": "请打开最新乐谱版本，再发送给助手。"})
+                return
         planner_current = current
         if "timeline_range" in payload:
             selection = payload["timeline_range"]
