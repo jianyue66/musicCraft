@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from math import isfinite
@@ -266,7 +267,9 @@ def _validate_response(value: object) -> dict:
     if not isinstance(value, dict) or value.get("type") not in {"edit", "question", "generate"}:
         raise ValueError("invalid response type")
     if value["type"] == "question":
-        if set(value) != {"type", "question"} or not isinstance(value["question"], str) or not value["question"].strip() or len(value["question"]) > 500:
+        if (set(value) != {"type", "question"} or not isinstance(value["question"], str)
+                or not value["question"].strip() or len(value["question"]) > 500
+                or re.search(r"[\ud800-\udfff]", value["question"])):
             raise ValueError("invalid question")
         return value
     if value["type"] == "generate":

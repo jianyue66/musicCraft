@@ -113,7 +113,10 @@ def validate_plan(candidate: dict, *, editable: bool = False) -> None:
     if candidate.get("style") not in STYLES:
         raise EditError("风格无效。")
     warnings = candidate.get("warnings", [])
-    if not isinstance(warnings, list) or any(not isinstance(warning, str) for warning in warnings):
+    if (not isinstance(warnings, list) or any(
+        not isinstance(warning, str) or re.search(r"[\ud800-\udfff]", warning)
+        for warning in warnings
+    )):
         raise EditError("乐谱提示无效。")
     tracks = candidate.get("tracks")
     if (
@@ -349,7 +352,7 @@ def _change_velocity(notes: list[dict], operation: dict) -> None:
 
 def _validate_note(note: dict, *, limit_duration: bool = True) -> None:
     if (
-        not isinstance(note.get("id"), str)
+        not isinstance(note.get("id"), str) or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", note["id"])
         or type(note.get("pitch")) is not int or not 0 <= note["pitch"] <= 127
         or type(note.get("tick")) is not int or note["tick"] < 0
         or type(note.get("duration")) is not int or note["duration"] < 1

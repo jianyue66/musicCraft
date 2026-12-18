@@ -17,7 +17,10 @@ const isVocalTrack = (track) => instrumentByTrack(track) === "vocal";
 const getSelectedTrack = () => current?.score.tracks.find((track) => track.role === current.trackRole);
 const maxPitchedTracks = 15;
 let voiceBanks = [];
-const pixelsPerQuarter = 60;
+const basePixelsPerQuarter = 60;
+const basePitchRow = 22;
+let zoom = 1;
+let pixelsPerQuarter = basePixelsPerQuarter;
 let projectId;
 let current;
 let project;
@@ -315,6 +318,8 @@ function renderDetails(detail) {
 }
 function clearEditor() {
   current = null;
+  zoom = 1;
+  pixelsPerQuarter = basePixelsPerQuarter;
   clearTrackDrag();
   stopPlayback();
   resetTimeline();
@@ -508,6 +513,7 @@ function renderTrackCards() {
     muteButton.setAttribute("aria-pressed", String(!!track.muted));
     muteButton.onclick = (event) => {
       event.stopPropagation();
+      stopPlayback();
       track.muted = !track.muted;
       markScoreDirty();
       renderScore();
@@ -547,7 +553,9 @@ function renderTrackCards() {
       }
       select.add(option);
     }
-    select.add(new Option("人声", "vocal"));
+    const vocalOption = new Option("人声", "vocal");
+    vocalOption.disabled = instrument === "drums" && pitchedCount >= maxPitchedTracks;
+    select.add(vocalOption);
     select.value = instrument;
     select.onchange = () => {
       stopPlayback();
@@ -697,6 +705,8 @@ function updateMusicProperty(field, input) {
   renderMusicProperties();
 }
 function renderPianoFor(plan) {
+  const layout = byId("piano-roll-wrap");
+  layout.style.setProperty("--pitch-row", `${basePitchRow * zoom}px`);
   const labels = byId("piano-labels"); labels.replaceChildren();
   // Include the full MIDI range so manually edited pitches remain visible.
   for (let pitch = 127; pitch >= 0; pitch--) {
@@ -727,7 +737,35 @@ function renderPianoFor(plan) {
   }
   renderGrid(barTicks, plan.meter[1] === 8 ? current.score.ppq * 1.5 : current.score.ppq);
   setPlayhead(playheadTick);
+  renderTimelineSelection();
 }
+
+byId("piano-roll-wrap").addEventListener("wheel", (event) => {
+  if (!event.ctrlKey || !current || !event.deltaY) return;
+  event.preventDefault();
+  const nextZoom = Math.max(.5, Math.min(3, zoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1)));
+  if (nextZoom === zoom) return;
+  const wrap = byId("piano-roll-wrap");
+  const rect = wrap.getBoundingClientRect();
+  const keyboardWidth = byId("piano-labels").offsetWidth;
+  const rulerHeight = byId("bar-ruler").offsetHeight;
+  const x = Math.max(0, event.clientX - rect.left - wrap.clientLeft - keyboardWidth);
+  const y = Math.max(0, event.clientY - rect.top - wrap.clientTop - rulerHeight);
+  const anchorX = wrap.scrollLeft + x;
+  const anchorY = wrap.scrollTop + y;
+  const selected = byId("notes-layer").querySelector(".note.selected")?.dataset.id;
+  const ratio = nextZoom / zoom;
+  zoom = nextZoom;
+  pixelsPerQuarter = basePixelsPerQuarter * zoom;
+  renderPianoFor(current.plan);
+  renderNotes();
+  if (selected !== undefined) {
+    [...byId("notes-layer").children].find((element) => element.dataset.id === selected)?.classList.add("selected");
+  }
+  wrap.scrollLeft = Math.max(0, anchorX * ratio - x);
+  wrap.scrollTop = Math.max(0, anchorY * ratio - y);
+}, { passive: false });
+
 function renderGrid(barTicks, beatTicks) {
   const grid = byId("grid-lines");
   grid.replaceChildren();
@@ -778,7 +816,7 @@ byId("piano-roll").ondblclick = (event) => {
   const { ppq, length_ticks: length } = current.score;
   const step = ppq / 2;
   const rect = byId("piano-roll").getBoundingClientRect();
-  const rowHeight = byId("piano-labels").firstElementChild.offsetHeight;
+  const rowHeight = basePitchRow * zoom;
   const rawTick = (event.clientX - rect.left) / pixelsPerQuarter * ppq;
   if (rawTick < 0 || rawTick >= length) return;
   const tick = Math.min(Math.round(rawTick / step), Math.ceil(length / step) - 1) * step;
@@ -879,7 +917,7 @@ function startNoteGesture(event, element, track, note, side) {
   const { tick, pitch, duration } = note;
   const { ppq, length_ticks: length } = current.score;
   const step = ppq / 2;
-  const rowHeight = byId("piano-labels").firstElementChild.offsetHeight;
+  const rowHeight = basePitchRow * zoom;
   const roll = byId("piano-roll");
   const origin = roll.getBoundingClientRect();
   const startX = event.clientX - origin.left;

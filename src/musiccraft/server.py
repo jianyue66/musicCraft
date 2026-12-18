@@ -218,8 +218,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.read_json()
             if payload is None:
                 return
-            title = payload.get("title", "未命名 MIDI 项目") if isinstance(payload, dict) else "未命名 MIDI 项目"
-            if not isinstance(title, str): self.send_json(400, {"error": "项目名称无效。"}); return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"error": "项目数据必须是 JSON 对象。"}); return
+            title = payload.get("title", "未命名 MIDI 项目")
+            if (not isinstance(title, str) or len(title) > 100
+                    or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", title)):
+                self.send_json(400, {"error": "项目名称必须是 100 字以内的有效文本。"}); return
             self.send_json(201, {"project": asdict(self.server.store.create(title))})
             return
         parts = path.split("/")
@@ -278,7 +282,8 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         text = payload.get("text") if isinstance(payload, dict) else None
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_PROMPT_LENGTH:
+        if (not isinstance(text, str) or not text.strip() or len(text) > MAX_PROMPT_LENGTH
+                or re.search(r"[\ud800-\udfff]", text)):
             self.send_json(400, {"error": f"请输入 1–{MAX_PROMPT_LENGTH} 字的修改要求。"}); return
         session_id = payload.get("session_id", project_id)
         if not isinstance(session_id, str) or self.server.store.session(project_id, session_id) is None:
@@ -405,8 +410,10 @@ class Handler(BaseHTTPRequestHandler):
         payload = self.read_json()
         if payload is None:
             return
-        if not isinstance(payload, dict) or not isinstance(payload.get("title"), str):
-            self.send_json(400, {"error": "项目名称无效。"})
+        if (not isinstance(payload, dict) or not isinstance(payload.get("title"), str)
+                or len(payload["title"]) > 100
+                or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", payload["title"])):
+            self.send_json(400, {"error": "项目名称必须是 100 字以内的有效文本。"})
             return
         project = self.server.store.update(project_id, payload["title"])
         if project is None:

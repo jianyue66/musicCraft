@@ -84,6 +84,20 @@ class WorkbenchTests(unittest.TestCase):
         with urlopen(Request(url + "/manual", data=json.dumps(data).encode()), timeout=2) as response:
             self.assertEqual(json.load(response)["version"], 3)
 
+    def test_project_title_rejects_invalid_text(self):
+        url = self.project_url(RemotePlanner.empty())
+        for title in ("bad\nname", "bad\ud800", "x" * 101):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(Request(url, method="PUT", data=json.dumps({"title": title}).encode()), timeout=2)
+            self.assertEqual(error.exception.code, 400)
+        self.assertEqual(self.store.get(self.project.id).title, "Test")
+
+    def test_create_project_requires_json_object(self):
+        url = self.project_url(RemotePlanner.empty()).rsplit("/", 1)[0]
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(url, method="POST", data=json.dumps(["wrong"]).encode()), timeout=2)
+        self.assertEqual(error.exception.code, 400)
+
     def test_ai_checks_displayed_version_and_saves_to_selected_session(self):
         url = self.project_url(RemotePlanner("https://example.invalid", "test"))
         project = self.project.id
@@ -122,6 +136,10 @@ class WorkbenchTests(unittest.TestCase):
         seed[1]["tick"] = 1920
         with self.assertRaisesRegex(ValueError, "seed melody"):
             _validate_response(response)
+
+    def test_model_question_can_contain_multiple_lines(self):
+        response = {"type": "question", "question": "请选择：\n钢琴或吉他？"}
+        self.assertEqual(_validate_response(response), response)
 
     def test_rhyme_check_reuses_endings(self):
         book = RhymeBook(Path("unused.sqlite3"))
