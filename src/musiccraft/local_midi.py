@@ -347,6 +347,7 @@ def fallback_arrange_section(
     target_tracks: list[str],
     *,
     style: str | None = None,
+    bar_degrees: list[int] | tuple[int, ...] | None = None,
 ) -> dict:
     """Rule-based fallback replacing notes in [first_bar, last_bar] on target_tracks."""
     ppq = int(score.get("ppq", PPQ))
@@ -375,7 +376,8 @@ def fallback_arrange_section(
             style or plan["style"],
             unique_eff_roles,
             (),
-        )
+        ),
+        bar_degrees=bar_degrees,
     )
     notes_by_eff = {
         part.role: [
@@ -394,11 +396,17 @@ def fallback_arrange_section(
     return merge_infilled_score(score, generated_by_role, range_start, range_end, bar_ticks=bar_ticks)
 
 
-def fallback_arrange_tracks(plan: dict, score: dict, missing_roles: list[str]) -> dict:
+def fallback_arrange_tracks(
+    plan: dict,
+    score: dict,
+    missing_roles: list[str],
+    *,
+    bar_degrees: list[int] | tuple[int, ...] | None = None,
+) -> dict:
     """Rule-based fallback generating notes for newly added tracks."""
     if not missing_roles:
         return copy.deepcopy(score)
-    return fallback_arrange_section(plan, score, 0, int(plan["bars"]) - 1, missing_roles)
+    return fallback_arrange_section(plan, score, 0, int(plan["bars"]) - 1, missing_roles, bar_degrees=bar_degrees)
 
 
 def fallback_arrange_extend(plan: dict, score: dict, old_bars: int, new_bars: int) -> dict:
@@ -592,6 +600,7 @@ class LocalMidiClient:
         target_tracks: list[str],
         *,
         allow_vocal_overwrite: bool = False,
+        condition_on_vocal: bool = False,
     ) -> list[dict[str, Any]]:
         tracks_by_role = {track["role"]: track for track in score.get("tracks", [])}
         for role in target_tracks:
@@ -612,7 +621,7 @@ class LocalMidiClient:
             is_target = role in target_set
             eff = track.get("instrument") or role
             is_muted = bool(track.get("muted", False))
-            ignore = (not is_target) and (is_muted or eff == "vocal")
+            ignore = (not is_target) and (is_muted or (eff == "vocal" and not condition_on_vocal))
             program, is_drum = _track_instrument_spec(track)
             notes_payload = (
                 []
@@ -651,6 +660,7 @@ class LocalMidiClient:
         allow_vocal_overwrite: bool = False,
         style: str | None = None,
         options: dict | None = None,
+        condition_on_vocal: bool = False,
     ) -> tuple[dict, str]:
         if not self.enabled:
             raise LocalMidiDisabledError("请先在设置中启用本地 MIDI-GPT 引擎。")
@@ -668,7 +678,10 @@ class LocalMidiClient:
             raise LocalMidiValidationError("请至少选择一条有效的重绘目标轨道。")
 
         tracks_payload = self._build_compose_tracks(
-            score, target_tracks, allow_vocal_overwrite=allow_vocal_overwrite
+            score,
+            target_tracks,
+            allow_vocal_overwrite=allow_vocal_overwrite,
+            condition_on_vocal=condition_on_vocal,
         )
         mode = "track_ar" if (first_bar == 0 and last_bar == bars - 1) else "infill"
         endpoint = "/infill" if mode == "infill" else "/compose"
@@ -710,6 +723,7 @@ class LocalMidiClient:
         *,
         options: dict | None = None,
         allow_vocal_overwrite: bool = False,
+        condition_on_vocal: bool = False,
     ) -> dict:
         if not new_roles:
             return copy.deepcopy(score)
@@ -721,6 +735,7 @@ class LocalMidiClient:
             target_tracks=new_roles,
             allow_vocal_overwrite=allow_vocal_overwrite,
             options=options,
+            condition_on_vocal=condition_on_vocal,
         )
         return merged
 

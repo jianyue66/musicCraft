@@ -12,6 +12,7 @@ from .vocal_compile import segment_vocal_phrases
 
 TONE_LABELS = {1: "阴平", 2: "阳平", 3: "上声", 4: "去声"}
 TOKEN_PATTERN = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]|[-ー]|[a-zA-Z0-9_]+")
+SECTION_HEADER_RE = re.compile(r"^\s*(?:\[([^\[\]]+)\]|【([^【】]+)】)\s*$")
 
 
 def _polyphones_for(char: str) -> list[str]:
@@ -345,3 +346,198 @@ def assist_vocal_lyric(
         return {"tokens": align_lyric_tokens(raw_tokens, slots)}
 
     raise ValueError(f"不支持的辅助操作：{action}")
+
+
+def _infer_section_type(label: str) -> str:
+    lowered = label.strip().lower()
+    if re.search(r"预副歌|导歌|过渡|pre[\s-]*chorus|\bpre\b", lowered):
+        return "prechorus"
+    if re.search(r"副歌|高潮|chorus|hook", lowered):
+        return "chorus"
+    if re.search(r"桥段|间奏|bridge", lowered):
+        return "bridge"
+    if re.search(r"引子|前奏|intro", lowered):
+        return "intro"
+    if re.search(r"尾声|尾奏|outro", lowered):
+        return "outro"
+    return "verse"
+
+
+def parse_lyrics_draft_sections(raw_text: str) -> list[dict]:
+    """Parse raw lyric draft text with optional [主歌]/[副歌] headers into structured sections."""
+    sections: list[dict] = []
+    current_section: dict | None = None
+    line_index = 0
+
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        header_match = SECTION_HEADER_RE.match(line)
+        if header_match:
+            label = (header_match.group(1) or header_match.group(2) or "").strip() or "段落"
+            current_section = {
+                "label": label,
+                "section_type": _infer_section_type(label),
+                "lines": [],
+            }
+            sections.append(current_section)
+            continue
+        tokens = ["-" if tok == "ー" else tok for tok in TOKEN_PATTERN.findall(line)]
+        while tokens and tokens[0] == "-":
+            tokens.pop(0)
+        if not tokens:
+            continue
+        if current_section is None:
+            current_section = {"label": "主歌", "section_type": "verse", "lines": []}
+            sections.append(current_section)
+        sustain_count = sum(1 for tok in tokens if tok == "-")
+        current_section["lines"].append({
+            "line_index": line_index,
+            "text": line,
+            "tokens": tokens,
+            "char_count": len(tokens) - sustain_count,
+            "sustain_count": sustain_count,
+        })
+        line_index += 1
+
+    return [sec for sec in sections if sec["lines"]]
+
+
+def _token_tone_number(token: str) -> int:
+    if not token or len(token) != 1 or not HAN.fullmatch(token):
+        return 0
+    raw = pypinyin_query(token, style=Style.TONE3, errors="ignore")
+    if not raw or not raw[0]:
+        return 0
+    text = str(raw[0][0])
+    if text and text[-1] in "1234":
+        return int(text[-1])
+    return 0
+
+
+def analyze_lyrics_draft(raw_text: str, *, rhyme_book: RhymeBook | None = None) -> dict:
+    """Analyze a pure-text lyrics draft without requiring any vocal track or MIDI notes."""
+    sections = parse_lyrics_draft_sections(raw_text)
+    book = rhyme_book if (rhyme_book is not None and getattr(rhyme_book, "path", None) and rhyme_book.path.is_file()) else None
+    flat_lines: list[dict] = []
+    rhyme_lines: list[str] = []
+
+    for section in sections:
+        for line in section["lines"]:
+            tones = [_token_tone_number(tok) for tok in line["tokens"]]
+            rhyme_info = None
+            han_chars = HAN.findall("".join(tok for tok in line["tokens"] if tok != "-"))
+            if han_chars:
+                last_han = han_chars[-1]
+                rhyme_lines.append("".join(han_chars))
+                if book is not None:
+                    entries = book.entries(char=last_han)
+                    if entries:
+                        rhyme_info = {
+                            "char": last_han,
+                            "rhyme_ids": list(dict.fromkeys(e["rhyme_id"] for e in entries)),
+                            "rhyme_names": list(dict.fromkeys(e["rhyme_name"] for e in entries)),
+                            "tones": [TONE_LABELS.get(e["tone"], "") for e in entries if e.get("tone") in TONE_LABELS],
+                            "pingze": list(dict.fromkeys(e.get("pingze", "") for e in entries if e.get("pingze"))),
+                        }
+            line["tones"] = tones
+            line["rhyme_info"] = rhyme_info
+            line["section_label"] = section["label"]
+            line["section_type"] = section["section_type"]
+            flat_lines.append(line)
+
+    common_rhyme_ids: list[str] = []
+    if book is not None and len(rhyme_lines) >= 2:
+        checked = book.check("\n".join(rhyme_lines))
+        common_rhyme_ids = checked.get("common_rhyme_ids", [])
+
+    return {
+        "sections": sections,
+        "lines": flat_lines,
+        "total_lines": len(flat_lines),
+        "total_chars": sum(line["char_count"] for line in flat_lines),
+        "common_rhyme_ids": common_rhyme_ids,
+    }
+
+
+def _rhyme_department_examples(rhyme_book: RhymeBook | None, rhyme_department: str) -> str:
+    query = rhyme_department.strip()
+    if not query or rhyme_book is None or not getattr(rhyme_book, "path", None) or not rhyme_book.path.is_file():
+        return ""
+    try:
+        for dept in rhyme_book.departments():
+            if query in (dept["id"], dept["name"]) or query in dept["name"]:
+                entries = rhyme_book.entries(rhyme_id=dept["id"])
+                sample = "".join(dict.fromkeys(e["char"] for e in entries[:48]))
+                return f"参考韵部「{dept['name']}」常用字：{sample}" if sample else ""
+    except Exception:
+        return ""
+    return ""
+
+
+def assist_lyrics_draft(
+    planner: RemotePlanner,
+    *,
+    action: str = "generate",
+    raw_text: str = "",
+    theme: str = "",
+    style: str = "pop",
+    rhyme_department: str = "",
+    hint: str = "",
+    rhyme_book: RhymeBook | None = None,
+) -> dict:
+    """Draft, continue, or polish structured pure-text lyrics before melody generation."""
+    if action not in {"generate", "continue", "polish"}:
+        raise ValueError(f"不支持的词稿辅助操作：{action}")
+    existing = raw_text.strip()
+    if action in {"continue", "polish"} and not existing:
+        raise ValueError("当前词稿为空，请先输入内容或使用「AI 写词」。")
+
+    rhyme_ref = _rhyme_department_examples(rhyme_book, rhyme_department)
+    rhyme_line = f"目标韵部：{rhyme_department or '句尾自然押同一中华新韵韵部'}" + (f"（{rhyme_ref}）" if rhyme_ref else "")
+    extra = f"\n补充要求：{hint.strip()}" if hint.strip() else ""
+
+    if action == "generate":
+        user_prompt = (
+            f"请创作一版适合直接谱曲的华语歌词草稿。\n"
+            f"主题意境：{theme.strip() or '夜晚微风与温柔思念'}\n"
+            f"风格：{style or 'pop'}\n"
+            f"{rhyme_line}{extra}\n\n"
+            "要求：\n"
+            "1. 使用段落标签 [主歌] 和 [副歌]（共 6–8 行，每行 5–10 字，节奏规整易于谱曲）。\n"
+            "2. 可在需要拖长音的字后适当加 ' -' 表示延音，严禁在行首写 '-'。\n"
+            '3. 只输出合法 JSON：{"raw_text": "[主歌]\\n...\\n\\n[副歌]\\n...", "summary": "简要说明"}。'
+        )
+    elif action == "continue":
+        user_prompt = (
+            f"请保留以下现有词稿原文不变，并在末尾续写下一个匹配段落（例如已有主歌则续写 [副歌]，已有副歌则续写 [桥段] 或 [主歌 2]）。\n"
+            f"风格：{style or 'pop'}\n"
+            f"主题意境：{theme.strip() or '延续已有意境'}\n"
+            f"{rhyme_line}{extra}\n\n"
+            f"现有词稿：\n{existing}\n\n"
+            '只输出合法 JSON（raw_text 必须包含保留的原文及新增段落）：{"raw_text": "...", "summary": "简要说明"}。'
+        )
+    else:
+        user_prompt = (
+            f"请润色以下歌词草稿：保留原有 [主歌]/[副歌] 等段落标签和基本句式长度，提升画面感、押韵工整度与可唱性（注意避免拗口倒字）。\n"
+            f"风格：{style or 'pop'}\n"
+            f"{rhyme_line}{extra}\n\n"
+            f"原词稿：\n{existing}\n\n"
+            '只输出合法 JSON：{"raw_text": "...", "summary": "简要说明"}。'
+        )
+
+    data = planner.chat_json([
+        {"role": "system", "content": "你是专业华语流行作词人。只输出合法 JSON 对象，不要 Markdown 代码块或多余说明。"},
+        {"role": "user", "content": user_prompt},
+    ])
+    new_text = data.get("raw_text")
+    if not isinstance(new_text, str) or not new_text.strip() or len(new_text) > 4000:
+        raise ValueError("AI 未返回有效的歌词草稿文本。")
+    summary = str(data.get("summary") or "").strip()[:200]
+    cleaned = new_text.strip()
+    return {
+        "raw_text": cleaned,
+        "summary": summary,
+        "analysis": analyze_lyrics_draft(cleaned, rhyme_book=rhyme_book),
+    }

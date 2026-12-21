@@ -34,10 +34,9 @@ let sessionId;
 let conversationReady = false;
 let deletingProject = false;
 let savingScore = false;
-let timelineMode = "point";
 let selectedRange;
-let rangeAnchor;
-let rangeCursor;
+let loopRangeEnabled = false;
+let noteClipboard = null;
 const selectedSessions = new Map();
 const drafts = new Map();
 const pendingProjects = new Set();
@@ -126,6 +125,23 @@ async function loadProjects(selected, options) {
   const next = projects.find((item) => item.id === (selected ?? projectId)) ?? projects[0];
   await openProject(next?.id, options);
 }
+function updateNewProjectModeUI() {
+  const mode = document.querySelector('input[name="new-project-start"]:checked')?.value || "editor";
+  const label = byId("new-project-prompt-label");
+  const promptInput = byId("new-project-prompt");
+  const submitButton = byId("submit-new-project");
+  const hasText = !!promptInput?.value.trim();
+  if (mode === "lyrics") {
+    if (label) label.textContent = "初始歌词草稿（可选，进入后也可让 AI 写词）";
+    if (promptInput) promptInput.placeholder = "例如：\n[主歌]\n夜风吹过旧街口\n\n[副歌]\n如果时间能倒流 -\n\n留空则进入空白词稿创作页。";
+    if (submitButton) submitButton.textContent = "创建并进入写歌词";
+  } else {
+    if (label) label.textContent = "初始创作提示词（可选）";
+    if (promptInput) promptInput.placeholder = "例如：做一段 90 BPM、C 小调、4/4 拍、八小节的 Lo-fi，包含钢琴、贝斯、旋律和鼓。留空则创建空白项目。";
+    if (submitButton) submitButton.textContent = hasText ? "创建并生成 MIDI" : "创建空白项目";
+  }
+}
+
 async function createProject() {
   if (!confirmDiscardEdits()) return;
   const dialog = byId("new-project-dialog");
@@ -133,10 +149,12 @@ async function createProject() {
   const promptInput = byId("new-project-prompt");
   const submitButton = byId("submit-new-project");
   const hint = byId("new-project-hint");
+  const defaultRadio = document.querySelector('input[name="new-project-start"][value="editor"]');
+  if (defaultRadio) defaultRadio.checked = true;
   titleInput.value = "我的 MIDI 项目";
   promptInput.value = "";
   submitButton.disabled = false;
-  submitButton.textContent = "创建空白项目";
+  updateNewProjectModeUI();
   const remoteText = remoteConfig?.api_key_configured ? "远程模型已配置" : "远程模型未配置（填写提示词需先配置）";
   const localText = localMidiHealth?.enabled === false
     ? "本地 MIDI-GPT 已关闭（将使用规则编曲）"
@@ -160,12 +178,12 @@ async function importMidi(file) {
     byId("status").textContent = "已导入 MIDI · 版本 1";
   }
 }
-async function openProject(id, { preserveDraft = false, discard, showEditor = false } = {}) {
+async function openProject(id, { preserveDraft = false, discard, showEditor = false, initialTab } = {}) {
   const sameProject = projectId === id;
   const revision = current?.editRevision;
   const discardConfirmed = discard?.draft === current && discard?.revision === revision;
   if (!(preserveDraft && sameProject) && !discardConfirmed && !confirmDiscardEdits()) return;
-  if (showEditor) selectTab("editor");
+  if (showEditor && !initialTab) selectTab("editor");
   const load = ++projectLoad;
   const versionRequest = ++versionLoad;
   byId("project-list").querySelectorAll(".project-item").forEach((button) => {
@@ -189,6 +207,7 @@ async function openProject(id, { preserveDraft = false, discard, showEditor = fa
     renderSessions();
     renderConversation([], id ? "正在读取项目…" : "请先在左侧新建项目或导入 MIDI。");
     clearEditor();
+    if (typeof loadProjectLyricsDraft === "function") loadProjectLyricsDraft(null);
   }
   if (!id) return;
   const detail = await request(`/api/projects/${encodeURIComponent(id)}`);
@@ -216,8 +235,12 @@ async function openProject(id, { preserveDraft = false, discard, showEditor = fa
       byId("status").textContent = error.message;
     }
   }
+  if (!keepCurrentDraft && typeof loadProjectLyricsDraft === "function") {
+    loadProjectLyricsDraft(detail);
+  }
   renderDetails(detail);
-  if (showEditor || (!sameProject && !byId("project-tabs").hidden)) selectTab("editor");
+  if (initialTab) selectTab(initialTab);
+  else if (showEditor || (!sameProject && !byId("project-tabs").hidden)) selectTab("editor");
   if (sessionId) await openSession(sessionId);
 }
 
@@ -245,6 +268,10 @@ function renderChatQuickChips() {
   const hasScore = !!current?.score?.tracks?.length;
   const chips = [];
   if (!hasScore) {
+    const hasDraftText = !!(project?.lyrics_draft?.raw_text?.trim() || byId("lyric-draft-textarea")?.value.trim());
+    if (hasDraftText) {
+      chips.push({ label: "✦ 词生曲写旋律", prompt: "根据我写的歌词草稿，生成一条抒情动听的人声主旋律轨道" });
+    }
     chips.push(
       { label: "流行编曲", prompt: "生成一段 8 小节温暖的 C 大调流行编曲，包含钢琴、贝斯、弦乐和轻鼓" },
       { label: "Lo-fi 伴奏", prompt: "生成一段 8 小节 82 BPM 的 Lo-fi 伴奏，电钢琴、低音贝斯和柔和鼓组" },
@@ -254,6 +281,7 @@ function renderChatQuickChips() {
     const inst = track ? instrumentByTrack(track) : null;
     if (track && isVocalTrack(track)) {
       chips.push(
+        { label: "✦ 为人声编曲", prompt: "保留当前人声轨不变，围绕它配一套温柔的流行钢琴、贝斯、弦乐和轻鼓编曲" },
         { label: "一键填词", prompt: "给当前人声轨所有乐句自动填一首意境温柔的中文歌词，押中华新韵" },
         { label: "AI 画包络", prompt: "给当前人声轨自动绘制自然连唱音高包络线，体现音程滑音、声调起伏和句尾颤音" },
         { label: "加高三度和声", prompt: "给当前人声轨生成一条柔和的高三度和声轨" },
@@ -652,6 +680,7 @@ function renderTrackCards() {
       const prevRole = current.trackRole;
       current.trackRole = track.role;
       if (splitTrackRole === track.role && prevRole) splitTrackRole = prevRole;
+      if (typeof setActiveRollTrackRole === "function") setActiveRollTrackRole(track.role);
       resetNoteSelection();
       renderScore();
       revealTrack();
@@ -913,6 +942,12 @@ function renderTrackControls() {
   byId("add-track").title = full ? "最多 15 条旋律轨道和 1 条鼓组轨道" : "新增一条空轨道";
   const lyricAdd = byId("lyric-add-vocal-track");
   if (lyricAdd) lyricAdd.disabled = !project || full;
+  const hasVocalNotes = !!current?.score?.tracks?.some((t) => isVocalTrack(t) && t.notes.length > 0);
+  const arrangeDisabled = !project || !hasVocalNotes;
+  const editorArrange = byId("editor-arrange-vocal-btn");
+  if (editorArrange) editorArrange.disabled = arrangeDisabled;
+  const lyricArrange = byId("lyric-arrange-btn");
+  if (lyricArrange) lyricArrange.disabled = arrangeDisabled;
   byId("remove-track").disabled = !getSelectedTrack();
   const playDisabled = !!playback || !hasPlayableNotes();
   byId("play").disabled = playDisabled;
@@ -1146,8 +1181,8 @@ document.addEventListener("keydown", (event) => {
   const isRedo = (key === "z" && event.shiftKey) || (key === "y" && !event.shiftKey);
   if (!isUndo && !isRedo) return;
   if (byId("tab-editor")?.hidden && byId("tab-lyrics")?.hidden) return;
-  if (byId("instrument-picker-dialog")?.open || byId("new-project-dialog")?.open) return;
-  if (timelineDrag || trackDrag || (typeof pitchEnvelopeDrag !== "undefined" && pitchEnvelopeDrag)) return;
+  if (byId("instrument-picker-dialog")?.open || byId("new-project-dialog")?.open || byId("vocal-arrange-dialog")?.open) return;
+  if (timelineDrag || (typeof rangeDrag !== "undefined" && rangeDrag) || (typeof marqueeDrag !== "undefined" && marqueeDrag) || trackDrag || (typeof pitchEnvelopeDrag !== "undefined" && pitchEnvelopeDrag)) return;
   const target = event.target;
   if (target instanceof HTMLElement) {
     if (target.isContentEditable) return;
@@ -1607,17 +1642,17 @@ byId("composer").onsubmit = async (event) => {
   const selected = sessionId;
   const text = prompt.value.trim();
   if (button.disabled || !id || !selected || !text) return;
-  if (rangeAnchor !== undefined || (timelineMode === "range" && timelineDrag)) {
-    status.textContent = "请先确定选区终点，或清除选区。";
+  if ((typeof rangeDrag !== "undefined" && rangeDrag) || (typeof marqueeDrag !== "undefined" && marqueeDrag)) {
+    status.textContent = "请先完成当前选区操作。";
     return;
   }
   await sendAssistantPrompt(id, selected, text, { timelineRange: selectedRange, commit: false });
 };
 
-byId("new-project-prompt").oninput = () => {
-  const hasPrompt = !!byId("new-project-prompt").value.trim();
-  byId("submit-new-project").textContent = hasPrompt ? "创建并生成 MIDI" : "创建空白项目";
-};
+byId("new-project-prompt").oninput = () => updateNewProjectModeUI();
+document.querySelectorAll('input[name="new-project-start"]').forEach((radio) => {
+  radio.addEventListener("change", () => updateNewProjectModeUI());
+});
 byId("new-project-prompt").onkeydown = (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.isComposing) {
     event.preventDefault();
@@ -1630,17 +1665,27 @@ byId("new-project-form").onsubmit = async (event) => {
   const dialog = byId("new-project-dialog");
   const submitButton = byId("submit-new-project");
   if (submitButton.disabled) return;
+  const startMode = document.querySelector('input[name="new-project-start"]:checked')?.value || "editor";
   const title = byId("new-project-title").value.trim() || "我的 MIDI 项目";
   const initialPrompt = byId("new-project-prompt").value.trim();
   submitButton.disabled = true;
   try {
     const discard = { draft: current, revision: current?.editRevision };
-    const result = await post("/api/projects", { title });
-    dialog.close();
-    await loadProjects(result.project.id, { discard, showEditor: true });
-    if (initialPrompt && projectId === result.project.id && sessionId) {
-      byId("prompt").value = initialPrompt;
-      await sendAssistantPrompt(projectId, sessionId, initialPrompt, { version: 0, commit: true });
+    if (startMode === "lyrics") {
+      const payload = { title };
+      if (initialPrompt) payload.lyrics_draft = { raw_text: initialPrompt };
+      const result = await post("/api/projects", payload);
+      dialog.close();
+      await loadProjects(result.project.id, { discard, initialTab: "lyrics" });
+      if (typeof setLyricStudioMode === "function") setLyricStudioMode("draft");
+    } else {
+      const result = await post("/api/projects", { title });
+      dialog.close();
+      await loadProjects(result.project.id, { discard, showEditor: true });
+      if (initialPrompt && projectId === result.project.id && sessionId) {
+        byId("prompt").value = initialPrompt;
+        await sendAssistantPrompt(projectId, sessionId, initialPrompt, { version: 0, commit: true });
+      }
     }
   } catch (error) {
     dialog.close();
@@ -1650,6 +1695,123 @@ byId("new-project-form").onsubmit = async (event) => {
     submitButton.disabled = false;
   }
 };
+
+const VOCAL_ARRANGE_EXAMPLES = [
+  { label: "城市民谣", prompt: "温柔的城市民谣，民谣吉他分解和弦配轻贝斯与柔和钢琴" },
+  { label: "流行乐队", prompt: "温暖的流行编曲，钢琴铺底、贝斯、弦乐和轻柔鼓组" },
+  { label: "港风摇滚", prompt: "90 年代港风流行摇滚，电吉他、钢琴、贝斯和有力鼓点" },
+  { label: "古风国风", prompt: "淡雅的古风编曲，古筝分解、长笛应和、大提琴与弦乐铺底" },
+];
+const VOCAL_ARRANGE_INST_IDS = [
+  "piano", "electric_piano", "steel_guitar", "nylon_guitar", "clean_guitar",
+  "overdrive_guitar", "bass", "acoustic_bass", "melody", "violin", "cello",
+  "flute", "guzheng", "pipa", "pad", "drums",
+];
+
+function renderVocalArrangeExamples() {
+  const box = byId("vocal-arrange-examples");
+  if (!box) return;
+  box.replaceChildren(...VOCAL_ARRANGE_EXAMPLES.map(({ label, prompt }) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-chip";
+    btn.textContent = label;
+    btn.title = prompt;
+    btn.onclick = () => {
+      const input = byId("vocal-arrange-prompt");
+      if (input) {
+        input.value = prompt;
+        input.focus();
+      }
+    };
+    return btn;
+  }));
+}
+
+function renderVocalArrangeInstruments() {
+  const box = byId("vocal-arrange-instruments");
+  if (!box) return;
+  const catalogIds = VOCAL_ARRANGE_INST_IDS.filter((id) => instruments[id]);
+  box.replaceChildren(...catalogIds.map((id) => {
+    const chip = document.createElement("label");
+    chip.className = "infill-track-chip";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = id;
+    chip.append(checkbox, document.createTextNode(getInstrumentName(id)));
+    return chip;
+  }));
+}
+
+function openVocalArrangeDialog() {
+  const dialog = byId("vocal-arrange-dialog");
+  if (!dialog || !current) return;
+  const hasVocalNotes = current.score.tracks.some((t) => isVocalTrack(t) && t.notes.length > 0);
+  if (!hasVocalNotes) {
+    byId("status").textContent = "请先通过词生曲或编辑器录入人声旋律，再生成伴奏编曲。";
+    return;
+  }
+  renderVocalArrangeExamples();
+  renderVocalArrangeInstruments();
+  byId("vocal-arrange-status").textContent = "";
+  byId("vocal-arrange-chords").hidden = true;
+  byId("vocal-arrange-chords").replaceChildren();
+  byId("submit-vocal-arrange").disabled = false;
+  dialog.showModal();
+  byId("vocal-arrange-prompt").focus();
+}
+
+byId("editor-arrange-vocal-btn")?.addEventListener("click", () => openVocalArrangeDialog());
+byId("lyric-arrange-btn")?.addEventListener("click", () => openVocalArrangeDialog());
+byId("cancel-vocal-arrange")?.addEventListener("click", () => byId("vocal-arrange-dialog")?.close());
+byId("vocal-arrange-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const dialog = byId("vocal-arrange-dialog");
+  const statusEl = byId("vocal-arrange-status");
+  const chordsEl = byId("vocal-arrange-chords");
+  const submitBtn = byId("submit-vocal-arrange");
+  const promptText = byId("vocal-arrange-prompt")?.value.trim() ?? "";
+  if (!current || !projectId || !promptText || submitBtn.disabled) return;
+  const checkedInsts = [...document.querySelectorAll('#vocal-arrange-instruments input[type="checkbox"]:checked')].map((el) => el.value);
+  const selectedTrack = getSelectedTrack();
+  const vocalTrack = (selectedTrack && isVocalTrack(selectedTrack) && selectedTrack.notes.length)
+    ? selectedTrack
+    : current.score.tracks.find((t) => isVocalTrack(t) && !t.muted && t.notes.length)
+      || current.score.tracks.find((t) => isVocalTrack(t) && t.notes.length);
+
+  submitBtn.disabled = true;
+  statusEl.textContent = "正在分析人声旋律和声并生成伴奏草稿…";
+  try {
+    const res = await post("/api/arrange/from-vocal", {
+      project_id: projectId,
+      prompt: promptText,
+      draft: { plan: structuredClone(current.plan), score: structuredClone(current.score) },
+      vocal_track: vocalTrack?.role ?? null,
+      tracks_override: checkedInsts.length ? checkedInsts : null,
+      replace_existing: byId("vocal-arrange-replace")?.checked ?? true,
+      commit: false,
+    });
+    applyAiScoreEdit(res.plan, res.score, "为人声生成编曲");
+    if (Array.isArray(res.chords) && res.chords.length && chordsEl) {
+      chordsEl.replaceChildren(...res.chords.map((c) => {
+        const badge = document.createElement("span");
+        badge.className = "chord-badge";
+        badge.textContent = `${c.bar}:${c.symbol}`;
+        return badge;
+      }));
+      chordsEl.hidden = false;
+    }
+    const chordText = Array.isArray(res.chords) ? res.chords.map((c) => `${c.bar}:${c.symbol}`).join(" | ") : "";
+    const statusSummary = `${res.explanation || "已生成编曲草稿"}${chordText ? ` · 和弦：${chordText}` : ""}`;
+    byId("status").textContent = statusSummary;
+    dialog.close();
+    selectTab("editor");
+  } catch (error) {
+    statusEl.textContent = `编曲失败：${error.message}`;
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
 
 for (const field of ["tempo", "bars", "meter"]) {
   byId(`music-${field}`).onchange = (event) => updateMusicProperty(field, event.target);
@@ -1817,7 +1979,7 @@ function updateInfillStatusControls() {
 function updateInfillPanel() {
   const panel = byId("infill-panel");
   if (!panel) return;
-  const activeRange = !!current && !!selectedRange && rangeAnchor === undefined;
+  const activeRange = !!current && !!selectedRange && selectedRange[1] > selectedRange[0];
   panel.hidden = !activeRange;
   if (!activeRange) {
     delete byId("infill-status").dataset.hint;

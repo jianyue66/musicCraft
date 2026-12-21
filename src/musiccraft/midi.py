@@ -59,7 +59,12 @@ def _fit_pitch_range(pitch: int, low: int, high: int) -> int:
     return max(0, min(127, pitch))
 
 
-def arrange(plan: MusicPlan, seed_melody: list[dict] | None = None) -> MusicScore:
+def arrange(
+    plan: MusicPlan,
+    seed_melody: list[dict] | None = None,
+    *,
+    bar_degrees: list[int] | tuple[int, ...] | None = None,
+) -> MusicScore:
     numerator, denominator = plan.meter
     bar_ticks = numerator * PPQ * 4 // denominator
     pulse_count = 2 if plan.meter == (6, 8) else numerator
@@ -95,7 +100,10 @@ def arrange(plan: MusicPlan, seed_melody: list[dict] | None = None) -> MusicScor
 
     for bar in range(plan.bars):
         start = bar * bar_ticks
-        degree = 0 if bar == plan.bars - 1 else progression[bar % len(progression)]
+        if bar_degrees is not None and bar < len(bar_degrees):
+            degree = int(bar_degrees[bar]) % 7
+        else:
+            degree = 0 if bar == plan.bars - 1 else progression[bar % len(progression)]
         offsets = (0, 2, 4, 6) if plan.style in {"lofi", "jazz"} else (0, 2, 4)
         chord = [root + scale[(degree + i) % 7] + 12 * ((degree + i) // 7) for i in offsets]
 

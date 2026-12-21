@@ -96,6 +96,8 @@ class ScoreComposer:
         allow_vocal_overwrite: bool = False,
         style: str | None = None,
         options: dict | None = None,
+        condition_on_vocal: bool = False,
+        bar_degrees: list[int] | tuple[int, ...] | None = None,
     ) -> dict:
         bar_text = f"第 {first_bar + 1} 小节" if first_bar == last_bar else f"第 {first_bar + 1}–{last_bar + 1} 小节"
         if self._local_active():
@@ -109,6 +111,7 @@ class ScoreComposer:
                     allow_vocal_overwrite=allow_vocal_overwrite,
                     style=style,
                     options=options,
+                    condition_on_vocal=condition_on_vocal,
                 )
                 self.used_midi_gpt = True
                 self.actions.append(f"本地 MIDI-GPT 重编{bar_text}")
@@ -119,10 +122,14 @@ class ScoreComposer:
                 self.used_fallback = True
                 self.fallback_warnings.append(f"本地 MIDI-GPT 重编{bar_text}失败（{error}），已回退至内置规则编曲。")
                 self.actions.append(f"已回退规则编曲{bar_text}")
-                return fallback_arrange_section(plan, score, first_bar, last_bar, target_tracks, style=style)
+                return fallback_arrange_section(
+                    plan, score, first_bar, last_bar, target_tracks, style=style, bar_degrees=bar_degrees
+                )
         self.used_fallback = True
         self.actions.append(f"规则重编{bar_text}（本地引擎未启用）")
-        return fallback_arrange_section(plan, score, first_bar, last_bar, target_tracks, style=style)
+        return fallback_arrange_section(
+            plan, score, first_bar, last_bar, target_tracks, style=style, bar_degrees=bar_degrees
+        )
 
     def generate_tracks(
         self,
@@ -131,6 +138,8 @@ class ScoreComposer:
         missing_roles: list[str],
         *,
         allow_vocal_overwrite: bool = False,
+        condition_on_vocal: bool = False,
+        bar_degrees: list[int] | tuple[int, ...] | None = None,
     ) -> dict:
         if self._local_active():
             try:
@@ -139,9 +148,18 @@ class ScoreComposer:
                     score,
                     missing_roles,
                     allow_vocal_overwrite=allow_vocal_overwrite,
+                    condition_on_vocal=condition_on_vocal,
                 )
                 self.used_midi_gpt = True
                 self.actions.append("本地 MIDI-GPT 新增音轨")
+                tracks_by_role = {t.get("role"): t for t in merged.get("tracks", [])}
+                empty_roles = [role for role in missing_roles if not tracks_by_role.get(role, {}).get("notes")]
+                if empty_roles:
+                    merged = fallback_arrange_tracks(plan, merged, empty_roles, bar_degrees=bar_degrees)
+                    self.used_fallback = True
+                    self.fallback_warnings.append(
+                        f"本地 MIDI-GPT 未为新增轨道（{', '.join(empty_roles)}）生成音符，已自动补全声部。"
+                    )
                 return merged
             except LocalMidiError as error:
                 if not self.client.fallback_to_arrange or not _can_fallback_on_error(error):
@@ -149,10 +167,10 @@ class ScoreComposer:
                 self.used_fallback = True
                 self.fallback_warnings.append(f"本地 MIDI-GPT 新增音轨失败（{error}），已回退至内置规则编曲。")
                 self.actions.append("已回退规则生成音轨")
-                return fallback_arrange_tracks(plan, score, missing_roles)
+                return fallback_arrange_tracks(plan, score, missing_roles, bar_degrees=bar_degrees)
         self.used_fallback = True
         self.actions.append("规则生成音轨（本地引擎未启用）")
-        return fallback_arrange_tracks(plan, score, missing_roles)
+        return fallback_arrange_tracks(plan, score, missing_roles, bar_degrees=bar_degrees)
 
     def extend_bars(self, plan: dict, score: dict, old_bars: int, new_bars: int) -> dict:
         bar_text = f"第 {old_bars + 1}–{new_bars} 小节"
@@ -207,6 +225,8 @@ class ScoreComposer:
             "fit_vocal_range": "适配人声音域",
             "shape_vocal_expression": "塑形人声表情",
             "draw_pitch_envelope": "绘制人声音高包络",
+            "compose_vocal_from_lyrics": "词生曲生成人声轨",
+            "arrange_for_vocal": "围绕人声生成编曲",
         }
         parts = list(dict.fromkeys(self.actions))
         det_labels = list(dict.fromkeys(

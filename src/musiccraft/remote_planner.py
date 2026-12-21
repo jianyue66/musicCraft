@@ -30,6 +30,7 @@ QUESTION_RULE = 'If clarification is needed, return {"type":"question","question
 GENERATE_PROMPT = f"""Generate a score in this format:
 {{"type":"generate","plan":{{"tempo":90,"key":"C","mode":"major","meter":[4,4],"bars":8,"style":"pop","tracks":["piano","bass","melody","drums"]}},"generation_options":{{"density":"medium","track_density":{{"drums":"low"}},"temperature":1.0}},"seed_melody":[{{"degree":0,"tick":0,"duration":240}},{{"degree":2,"tick":240,"duration":240}}]}}
 Local MIDI-GPT performs the actual multi-track arrangement from plan and optional generation_options (density: "auto"|"low"|"medium"|"high", optional track_density per role, temperature: 0.5–1.5). seed_melody (2–16 notes, optional) is used only as fallback if the local model is unavailable. Tempo: integer 40–220; bars: integer 1–32; mode: major or minor; meter: [3,4], [4,4], or [6,8]. If seed_melody is provided, use integer degree -14..14, duration 1..3840 (for vocal tracks keep durations between an eighth note 240 and 1 bar: 1920 for 4/4, 1440 for 3/4 or 6/8), and ticks within the first bar (0–1919 for 4/4, 0–1439 for 3/4 or 6/8, at 480 ticks per quarter note).
+If the project has lyrics_draft in context or the user asks to compose a vocal melody directly from lyrics on an empty project, you may instead return {{"type":"edit","summary":"简要中文总结","operations":[{{"type":"compose_vocal_from_lyrics","lyrics":"可选（留空自动读取项目 lyrics_draft）","tempo":90,"key":"C","mode":"major","meter":[4,4],"vocal_range":"female","feel":"lyrical"}}]}} (optionally followed by {{"type":"arrange_for_vocal","prompt":"编曲风格与配器描述"}}).
 {PLAN_OPTIONS}
 {QUESTION_RULE}"""
 EDIT_PROMPT = f"""For this score, return {{"type":"edit","summary":"简要中文总结本次改动（可选）","operations":[...]}}, or {{"type":"reply","reply":"..."}} for pure analysis/advice/lyric check without modifying the score. You are the music director commanding a local MIDI-GPT neural arranger (for musical creation) and deterministic score/track/vocal tools (for exact edits). Use only these operations:
@@ -63,6 +64,8 @@ EDIT_PROMPT = f"""For this score, return {{"type":"edit","summary":"简要中文
   - fit_vocal_range: {{"track":"role", "preset":"female"|"male"|"soprano"|"alto"|"tenor"|"bass", "min_pitch":60, "max_pitch":79, "mode":"track"|"phrase"|"note", "bars":[1,4]}}. Shifts vocal notes by octaves into a comfortable singing range.
   - shape_vocal_expression: {{"track":"role", "preset":"pop_expressive"|"ballad"|"clean", "scoop":true, "fall":true, "vibrato":{{"depth":28,"rate":5.2}}, "breath_gap":true, "bars":[1,4]}}. Writes 65-point pitch_envelope scoops/falls, vibrato on long/phrase-end notes, and breath gaps between phrases.
   - draw_pitch_envelope: {{"track":"role", "style":"natural"|"ballad"|"cry"|"rnb"|"opera"|"clean", "intensity":1.0, "bars":[1,4], "phrase_indices":[1], "note_ids":["..."], "anchors":[[0.0,-180],[0.25,0],[1.0,-120]], "notes_anchors":{{"v-4":[[0.0,0],[0.6,120],[1.0,-160]]}}, "reset_scalars":true}}. Synthesizes smooth context-aware 65-point pitch_envelope curves (neighbor portamento, Mandarin tone contour, adaptive vibrato) or interpolates sparse [t(0..1), cents(-1200..1200)] anchors into smooth curves. Prefer draw_pitch_envelope whenever the user asks to draw/auto-generate pitch envelopes or ornate melisma/cry/opera curves.
+  - compose_vocal_from_lyrics: {{"lyrics":"可选（留空自动读取项目 lyrics_draft）", "use_draft":true, "tempo":90, "key":"C", "mode":"major", "meter":[4,4], "style":"pop", "vocal_range":"female"|"male"|"soprano"|"alto"|"tenor"|"bass", "feel":"lyrical"|"narrative"|"rhythmic", "voice_bank":"可选声库名/ID", "hint":"可选旋律提示"}}. Composes a singable monophonic vocal melody directly from lyrics (AI melody preferred with local Mandarin tone fallback; durations strictly eighth note to 1 bar).
+  - arrange_for_vocal: {{"prompt":"编曲风格与配器提示词（必填）", "vocal_track":"可选人声轨 role", "tracks":["可选手动覆盖乐器"], "replace_existing":true}}. Preserves all vocal tracks completely untouched and arranges accompaniment tracks conditioned on the vocal melody (via MIDI-GPT when available, or harmony-aware chord inference fallback).
 - update_note: {{"track":"existing role", "note_id":"...", "changes": {{"pitch":0-127, "tick":0+, "duration":1-3840, "velocity":1-127, "vocal":{{"lyric":"春","pinyin":"chun","vibrato_depth":35}}}}}} (vocal optional, only on vocal tracks).
 - insert_notes: {{"track":"...", "notes":[{{"id":"new-id","pitch":0-127,"tick":0,"duration":1-3840,"velocity":1-127}}]}}. Set optional snap:false for exact timing; default snaps to eighth notes. May include "vocal" on vocal tracks. On vocal tracks, AI-generated lyric notes must be monophonic with durations between an eighth note (240 ticks at 480 PPQ) and 1 bar (1920 for 4/4, 1440 for 3/4 or 6/8).
 Batch operations below take track and exactly one of note_ids (existing IDs) or selection. Prefer selection for regions: {{"bars":[2,4],"pitch":[60,72]}} (inclusive bars and pitches, bars start at 1), {{"ticks":[0,480]}} (end exclusive), or {{"all":true}}. Time filters match note starts, using current meter and score PPQ. Do not combine bars and ticks.
@@ -127,6 +130,14 @@ def build_messages(
             system += "\nInstalled local voice banks (voice_banks): " + _json(assistant_context["voice_banks"])
         if assistant_context.get("vocal_analysis"):
             system += "\nVocal tracks lyric/rhyme/range analysis: " + _json(assistant_context["vocal_analysis"])
+        if assistant_context.get("lyrics_draft"):
+            system += "\nProject lyrics draft (lyrics_draft): " + _json(assistant_context["lyrics_draft"])
+        if assistant_context.get("workflow_stage"):
+            system += (
+                f"\nWorkflow stage hint: {assistant_context['workflow_stage']}. "
+                "When lyrics_draft exists without vocal notes, you can offer or run compose_vocal_from_lyrics. "
+                "When vocal notes exist without accompaniment, you can offer or run arrange_for_vocal."
+            )
     system_message = {"role": "system", "content": system}
     user_message = {"role": "user", "content": text}
     remaining = limit - len(_json([system_message, user_message]))

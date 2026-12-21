@@ -160,6 +160,9 @@ class MidiWorkerTests(unittest.TestCase):
         self.assertEqual(v_b_attrs[0]["bar_max_polyphony"], 0)
         self.assertEqual(v_t_attrs["silence_proportion"], 2)
 
+        low_t_attrs, _ = mw._density_attributes(caps, is_drum=False, density="low", target_bars=[0], is_vocal=False)
+        self.assertLess(low_t_attrs["silence_proportion"], 5)
+
     def test_worker_http_origin_guard_endpoints_and_busy_lock(self):
         state = mw.WorkerState("prism_medium", "cpu", 0.0)
         engine = _FakeEngine()

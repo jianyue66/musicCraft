@@ -38,14 +38,29 @@ from .local_voice import (
     cache_wav_path,
     render_vocal_phrases,
 )
-from .lyrics import analyze_vocal_lyrics, assist_vocal_lyric, generate_vocal_lyrics
+from .lyrics import (
+    analyze_lyrics_draft,
+    analyze_vocal_lyrics,
+    assist_lyrics_draft,
+    assist_vocal_lyric,
+    generate_vocal_lyrics,
+)
 from .midi import MusicScore, arrange, encode_midi
 from .midi_import import decode_midi
 from .pitch_contour import CONTOUR_STYLES, ai_plan_pitch_envelopes, generate_track_pitch_envelopes
 from .planner import MusicPlan
-from .projects import ConversationChanged, ProjectNotFound, ProjectStore, ScoreVersionChanged
+from .projects import (
+    ConversationChanged,
+    ProjectNotFound,
+    ProjectStore,
+    ScoreVersionChanged,
+    default_lyrics_draft,
+    normalize_lyrics_draft,
+)
 from .remote_planner import ContextLimitExceeded, RemotePlanner, RemotePlannerError, RemotePlannerTimeout
+from .vocal_arrange import arrange_from_vocal
 from .vocal_compile import segment_vocal_phrases
+from .vocal_compose import compose_vocal_from_lyrics, recompose_vocal_phrase
 from .rhyme import HAN, RhymeBook, data_dir
 from .voice import MAX_VOICE_BYTES, VoiceLibrary, lyric_pinyin
 
@@ -249,6 +264,14 @@ class Handler(BaseHTTPRequestHandler):
                     project = self.server.store.get(parts[3])
                     title = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", project.title if project else "未命名 MIDI 项目").strip() or "未命名 MIDI 项目"
                     self.send_midi(midi, f"{title}-版本{version}.mid")
+                return
+            if len(parts) == 5 and parts[4] == "lyrics-draft":
+                draft = self.server.store.get_lyrics_draft(parts[3])
+                if draft is None:
+                    self.send_json(404, {"error": "项目不存在。"})
+                    return
+                analysis = self._safe_analyze_lyrics_draft(draft["raw_text"])
+                self.send_json(200, {"project_id": parts[3], "lyrics_draft": draft, "analysis": analysis}, no_store=True)
                 return
             if len(parts) == 4:
                 detail = self.server.store.detail(parts[3])
@@ -472,6 +495,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, res, no_store=True)
             return
+        if path == "/api/vocal/compose-from-lyrics":
+            self.compose_vocal_from_lyrics_route()
+            return
+        if path == "/api/vocal/recompose-phrase":
+            self.recompose_vocal_phrase_route()
+            return
+        if path == "/api/arrange/from-vocal":
+            self.arrange_from_vocal_route()
+            return
         if path == "/api/vocal/envelope/auto":
             payload = self.read_json()
             if payload is None:
@@ -588,9 +620,18 @@ class Handler(BaseHTTPRequestHandler):
             if (not isinstance(title, str) or len(title) > 100
                     or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", title)):
                 self.send_json(400, {"error": "项目名称必须是 100 字以内的有效文本。"}); return
-            self.send_json(201, {"project": asdict(self.server.store.create(title))})
+            lyrics_draft = None
+            if "lyrics_draft" in payload and payload["lyrics_draft"] is not None:
+                try:
+                    lyrics_draft = normalize_lyrics_draft(payload["lyrics_draft"])
+                except ValueError as error:
+                    self.send_json(400, {"error": str(error)}); return
+            self.send_json(201, {"project": asdict(self.server.store.create(title, lyrics_draft=lyrics_draft))})
             return
         parts = path.split("/")
+        if len(parts) == 6 and parts[1:3] == ["api", "projects"] and parts[4] == "lyrics-draft" and parts[5] == "assist":
+            self.assist_lyrics_draft_route(parts[3])
+            return
         if len(parts) == 5 and parts[1:3] == ["api", "projects"] and parts[4] == "sessions":
             project_id = parts[3]
             if self.server.store.get(project_id) is None:
@@ -716,11 +757,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "active_track 参数无效。"})
             return
         voice_banks_list = self.server.voices.list()
+        lyrics_draft = self.server.store.get_lyrics_draft(project_id)
         assistant_context = _build_assistant_context(
             base_current,
             active_track=active_track,
             voice_banks=voice_banks_list,
             rhyme_book=self.server.rhymes,
+            lyrics_draft=lyrics_draft,
         )
         local_client = self.server.local_midi
         local_midi_info = {
@@ -798,8 +841,12 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     initial_count += 1
                 plan_data, _ = apply_edits(plan_data, {}, operations[:initial_count])
-                score_data = composer.generate(_plan_from_dict(plan_data))
-                operations = operations[initial_count:]
+                remaining_ops = operations[initial_count:]
+                if remaining_ops and isinstance(remaining_ops[0], dict) and remaining_ops[0].get("type") == "compose_vocal_from_lyrics":
+                    score_data = {}
+                else:
+                    score_data = composer.generate(_plan_from_dict(plan_data))
+                operations = remaining_ops
             executed_operations = list(operations)
             plan_data, score_data = apply_edits(
                 plan_data,
@@ -808,6 +855,8 @@ class Handler(BaseHTTPRequestHandler):
                 composer=composer,
                 timeline_range=planner_current.get("timeline_range") if planner_current else None,
                 voice_banks=voice_banks_list,
+                planner=planner,
+                lyrics_draft=lyrics_draft,
             )
             if composer.fallback_warnings:
                 existing_warnings = list(plan_data.get("warnings", []))
@@ -881,6 +930,28 @@ class Handler(BaseHTTPRequestHandler):
             self.update_instrument_preferences()
             return
         parts = path.split("/")
+        if len(parts) == 5 and parts[1:3] == ["api", "projects"] and parts[4] == "lyrics-draft":
+            project_id = parts[3]
+            if self.server.store.get(project_id) is None:
+                self.send_json(404, {"error": "项目不存在。"})
+                return
+            payload = self.read_json()
+            if payload is None:
+                return
+            try:
+                draft = self.server.store.update_lyrics_draft(project_id, payload)
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+                return
+            except sqlite3.Error:
+                self.send_json(500, {"error": "无法保存词稿。"})
+                return
+            if draft is None:
+                self.send_json(404, {"error": "项目不存在。"})
+                return
+            analysis = self._safe_analyze_lyrics_draft(draft["raw_text"])
+            self.send_json(200, {"project_id": project_id, "lyrics_draft": draft, "analysis": analysis}, no_store=True)
+            return
         if len(parts) == 6 and parts[1:3] == ["api", "projects"] and parts[4] == "sessions":
             title = self.read_session_title()
             if title is None:
@@ -932,6 +1003,284 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "项目不存在。"})
             return
         self.send_json(200, {"deleted": True})
+
+    def _safe_analyze_lyrics_draft(self, raw_text: str) -> dict:
+        try:
+            return analyze_lyrics_draft(raw_text, rhyme_book=self.server.rhymes)
+        except sqlite3.Error:
+            return analyze_lyrics_draft(raw_text, rhyme_book=None)
+
+    def assist_lyrics_draft_route(self, project_id: str) -> None:
+        if self.server.store.get(project_id) is None:
+            self.send_json(404, {"error": "项目不存在。"})
+            return
+        payload = self.read_json()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "请求数据必须是 JSON 对象。"})
+            return
+        action = str(payload.get("action") or "generate").strip()
+        if action not in {"generate", "continue", "polish"}:
+            self.send_json(400, {"error": "action 必须是 generate、continue 或 polish。"})
+            return
+        planner = self.server.planner
+        if not planner.api_key:
+            self.send_json(503, {"error": "请先在远程模型设置中配置 Base URL 和 API Key。"})
+            return
+        try:
+            res = assist_lyrics_draft(
+                planner,
+                action=action,
+                raw_text=str(payload.get("raw_text") or ""),
+                theme=str(payload.get("theme") or ""),
+                style=str(payload.get("style") or "pop"),
+                rhyme_department=str(payload.get("rhyme_department") or ""),
+                hint=str(payload.get("hint") or ""),
+                rhyme_book=self.server.rhymes,
+            )
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        except RemotePlannerTimeout:
+            self.send_json(504, {"error": "AI 写词请求超时，请重试。"})
+            return
+        except RemotePlannerError as error:
+            self.send_json(502, {"error": str(error)})
+            return
+        self.send_json(200, res, no_store=True)
+
+    def compose_vocal_from_lyrics_route(self) -> None:
+        payload = self.read_json(MAX_MANUAL_REQUEST_BYTES)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "请求数据必须是 JSON 对象。"})
+            return
+        project_id = payload.get("project_id")
+        if project_id is not None:
+            if not isinstance(project_id, str) or self.server.store.get(project_id) is None:
+                self.send_json(404, {"error": "项目不存在。"})
+                return
+        lyrics_text = payload.get("lyrics_text")
+        if lyrics_text is None and project_id:
+            saved_draft = self.server.store.get_lyrics_draft(project_id)
+            lyrics_text = (saved_draft or default_lyrics_draft())["raw_text"]
+        if not isinstance(lyrics_text, str) or not lyrics_text.strip():
+            self.send_json(400, {"error": "请先输入至少一句歌词。"})
+            return
+        commit = payload.get("commit", False)
+        if type(commit) is not bool:
+            self.send_json(400, {"error": "commit 参数必须是布尔值。"})
+            return
+        expected_version = payload.get("expected_version", 0)
+        if commit and (not project_id or type(expected_version) is not int or expected_version < 0):
+            self.send_json(400, {"error": "保存版本时必须提供有效的 project_id 与 expected_version。"})
+            return
+
+        base_plan = None
+        base_score = None
+        raw_draft = payload.get("draft")
+        if isinstance(raw_draft, dict) and isinstance(raw_draft.get("plan"), dict) and isinstance(raw_draft.get("score"), dict):
+            try:
+                validate_plan(raw_draft["plan"], editable=True)
+                validate_score(raw_draft["plan"], raw_draft["score"])
+            except (EditError, ValueError, KeyError, TypeError) as error:
+                self.send_json(422, {"error": f"乐谱草稿未通过校验：{error}"})
+                return
+            base_plan, base_score = raw_draft["plan"], raw_draft["score"]
+        elif raw_draft is None and project_id and "draft" not in payload:
+            detail = self.server.store.detail(project_id)
+            if detail and detail.get("latest_version"):
+                base_plan = detail["latest_version"]["plan"]
+                base_score = detail["latest_version"]["score"]
+
+        if payload.get("save_draft") and project_id:
+            try:
+                current_draft = self.server.store.get_lyrics_draft(project_id) or default_lyrics_draft()
+                self.server.store.update_lyrics_draft(project_id, {**current_draft, "raw_text": lyrics_text})
+            except (ValueError, sqlite3.Error):
+                pass
+
+        try:
+            result = compose_vocal_from_lyrics(
+                lyrics_text,
+                plan=base_plan,
+                existing_score=base_score,
+                planner=self.server.planner,
+                compose_mode=str(payload.get("compose_mode") or "ai"),
+                tempo=payload.get("tempo"),
+                key=payload.get("key"),
+                scale_mode=payload.get("mode"),
+                meter=payload.get("meter"),
+                style=payload.get("style"),
+                vocal_range=str(payload.get("vocal_range") or "female"),
+                feel=str(payload.get("feel") or "lyrical"),
+                voice_bank=payload.get("voice_bank"),
+                target_track_role=payload.get("target_track"),
+                hint=str(payload.get("hint") or ""),
+            )
+        except (EditError, ValueError, KeyError, TypeError) as error:
+            self.send_json(422, {"error": f"词生曲生成失败：{error}"})
+            return
+
+        if not commit:
+            self.send_json(200, {**result, "committed": False}, no_store=True)
+            return
+        try:
+            plan_obj = _plan_from_dict(result["plan"])
+            score_obj = _score_from_dict(result["score"])
+            midi = encode_midi(plan_obj, score_obj)
+            version = self.server.store.save_version(
+                project_id,
+                "词生曲生成人声轨",
+                result["plan"],
+                result["score"],
+                midi,
+                expected_version=expected_version,
+            )
+        except ProjectNotFound as error:
+            self.send_json(404, {"error": str(error)})
+            return
+        except ScoreVersionChanged as error:
+            self.send_json(409, {"error": str(error), "latest_version": error.latest_version})
+            return
+        self.send_json(201, {**result, "committed": True, "version": version}, no_store=True)
+
+    def recompose_vocal_phrase_route(self) -> None:
+        payload = self.read_json(MAX_MANUAL_REQUEST_BYTES)
+        if payload is None:
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("plan"), dict) or not isinstance(payload.get("score"), dict):
+            self.send_json(400, {"error": "请提供有效的 plan 和 score。"})
+            return
+        track_role = payload.get("track_role")
+        if not isinstance(track_role, str) or not track_role:
+            self.send_json(400, {"error": "请提供有效的人声轨道 track_role。"})
+            return
+        try:
+            validate_plan(payload["plan"], editable=True)
+            validate_score(payload["plan"], payload["score"])
+            raw_idx = payload.get("phrase_index")
+            if raw_idx is not None and type(raw_idx) is not int:
+                raise ValueError("phrase_index 必须是整数。")
+            raw_seed = payload.get("variant_seed", 1)
+            if type(raw_seed) is not int:
+                raise ValueError("variant_seed 必须是整数。")
+            result = recompose_vocal_phrase(
+                payload["plan"],
+                payload["score"],
+                track_role=track_role,
+                phrase_id=payload.get("phrase_id") if isinstance(payload.get("phrase_id"), str) else None,
+                phrase_index=raw_idx,
+                hint=str(payload.get("hint") or ""),
+                compose_mode=str(payload.get("compose_mode") or "ai"),
+                vocal_range=str(payload.get("vocal_range") or "auto"),
+                feel=str(payload.get("feel") or "lyrical"),
+                variant_seed=raw_seed,
+                planner=self.server.planner,
+            )
+        except (EditError, ValueError, KeyError, TypeError) as error:
+            self.send_json(422, {"error": f"单句重谱失败：{error}"})
+            return
+        self.send_json(200, result, no_store=True)
+
+    def arrange_from_vocal_route(self) -> None:
+        payload = self.read_json(MAX_MANUAL_REQUEST_BYTES)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "请求数据必须是 JSON 对象。"})
+            return
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt.strip()) > 500:
+            self.send_json(400, {"error": "请输入 1–500 字的编曲风格提示词。"})
+            return
+        project_id = payload.get("project_id")
+        if project_id is not None:
+            if not isinstance(project_id, str) or self.server.store.get(project_id) is None:
+                self.send_json(404, {"error": "项目不存在。"})
+                return
+        commit = payload.get("commit", False)
+        if type(commit) is not bool:
+            self.send_json(400, {"error": "commit 参数必须是布尔值。"})
+            return
+        expected_version = payload.get("expected_version", 0)
+        if commit and (not project_id or type(expected_version) is not int or expected_version < 0):
+            self.send_json(400, {"error": "保存版本时必须提供有效的 project_id 与 expected_version。"})
+            return
+        replace_existing = payload.get("replace_existing", True)
+        if type(replace_existing) is not bool:
+            self.send_json(400, {"error": "replace_existing 必须是布尔值。"})
+            return
+        tracks_override = payload.get("tracks_override")
+        if tracks_override is not None and (
+            not isinstance(tracks_override, list) or any(not isinstance(item, str) for item in tracks_override)
+        ):
+            self.send_json(400, {"error": "tracks_override 必须是乐器 ID 列表。"})
+            return
+
+        base_plan = None
+        base_score = None
+        raw_draft = payload.get("draft")
+        if isinstance(raw_draft, dict) and isinstance(raw_draft.get("plan"), dict) and isinstance(raw_draft.get("score"), dict):
+            try:
+                validate_plan(raw_draft["plan"], editable=True)
+                validate_score(raw_draft["plan"], raw_draft["score"])
+            except (EditError, ValueError, KeyError, TypeError) as error:
+                self.send_json(422, {"error": f"乐谱草稿未通过校验：{error}"})
+                return
+            base_plan, base_score = raw_draft["plan"], raw_draft["score"]
+        elif project_id:
+            detail = self.server.store.detail(project_id)
+            if detail and detail.get("latest_version"):
+                base_plan = detail["latest_version"]["plan"]
+                base_score = detail["latest_version"]["score"]
+        if base_plan is None or base_score is None:
+            self.send_json(422, {"error": "请先生成或录入人声轨后再进行围绕人声编曲。"})
+            return
+
+        lyrics_draft = self.server.store.get_lyrics_draft(project_id) if project_id else None
+        composer = ScoreComposer(self.server.local_midi)
+        try:
+            result = arrange_from_vocal(
+                base_plan,
+                base_score,
+                prompt=prompt,
+                vocal_track_role=payload.get("vocal_track") if isinstance(payload.get("vocal_track"), str) else None,
+                tracks_override=tracks_override,
+                replace_existing_accompaniment=replace_existing,
+                lyrics_draft=lyrics_draft,
+                planner=self.server.planner,
+                composer=composer,
+            )
+        except LocalMidiError as error:
+            self.send_json(local_midi_status(error), {"error": str(error)})
+            return
+        except (EditError, ValueError, KeyError, TypeError) as error:
+            self.send_json(422, {"error": f"围绕人声编曲失败：{error}"})
+            return
+
+        if not commit:
+            self.send_json(200, {**result, "committed": False}, no_store=True)
+            return
+        try:
+            midi = encode_midi(_plan_from_dict(result["plan"]), _score_from_dict(result["score"]))
+            version = self.server.store.save_version(
+                project_id,
+                f"为人声生成编曲：{prompt.strip()[:40]}",
+                result["plan"],
+                result["score"],
+                midi,
+                expected_version=expected_version,
+            )
+        except ProjectNotFound as error:
+            self.send_json(404, {"error": str(error)})
+            return
+        except ScoreVersionChanged as error:
+            self.send_json(409, {"error": str(error), "latest_version": error.latest_version})
+            return
+        self.send_json(201, {**result, "committed": True, "version": version}, no_store=True)
 
     def read_session_title(self, *, allow_empty: bool = False) -> str | None:
         payload = self.read_json()
@@ -1225,6 +1574,7 @@ def _build_assistant_context(
     active_track: str | None = None,
     voice_banks: list[dict] | None = None,
     rhyme_book: RhymeBook | None = None,
+    lyrics_draft: dict | None = None,
 ) -> dict:
     ctx: dict = {}
     tracks = (current or {}).get("score", {}).get("tracks", []) if isinstance(current, dict) else []
@@ -1240,6 +1590,37 @@ def _build_assistant_context(
             }
             for bank in voice_banks
         ]
+    has_draft = isinstance(lyrics_draft, dict) and bool(str(lyrics_draft.get("raw_text") or "").strip())
+    if has_draft:
+        raw_text = str(lyrics_draft["raw_text"])
+        try:
+            draft_analysis = analyze_lyrics_draft(raw_text, rhyme_book=None)
+        except Exception:
+            draft_analysis = {"sections": [], "total_lines": 0, "total_chars": 0}
+        ctx["lyrics_draft"] = {
+            "has_draft": True,
+            "sections": [sec["label"] for sec in draft_analysis.get("sections", [])],
+            "line_count": draft_analysis.get("total_lines", 0),
+            "char_count": draft_analysis.get("total_chars", 0),
+            "theme": lyrics_draft.get("theme") or "",
+            "style_hint": lyrics_draft.get("style_hint") or "",
+            "rhyme_scheme": lyrics_draft.get("rhyme_scheme") or "",
+            "raw_text": raw_text[:1500],
+        }
+    has_vocal_notes = any(
+        (t.get("instrument") or t.get("role")) == "vocal" and bool(t.get("notes"))
+        for t in tracks
+    )
+    has_accompaniment_notes = any(
+        (t.get("instrument") or t.get("role")) != "vocal" and bool(t.get("notes"))
+        for t in tracks
+    )
+    if has_draft and not has_vocal_notes:
+        ctx["workflow_stage"] = "lyrics_draft_only"
+    elif has_vocal_notes and not has_accompaniment_notes:
+        ctx["workflow_stage"] = "vocal_ready_needs_arrangement"
+    elif has_vocal_notes and has_accompaniment_notes:
+        ctx["workflow_stage"] = "arranged"
     if tracks and isinstance(current, dict):
         plan = current.get("plan") or {}
         score = current.get("score") or {}

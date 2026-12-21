@@ -63,9 +63,9 @@
                       <ul id="score-warnings" aria-label="乐谱提示"></ul>
                     </details>
                   </div>
-                  <div class="timeline-mode" role="group" aria-label="时间轴模式">
-                    <button id="timeline-point" class="secondary" type="button" aria-pressed="true" title="点击时间轴定位播放起点">取点</button>
-                    <button id="timeline-range" class="secondary" type="button" aria-pressed="false" title="框选小节范围用于 AI 重绘或对话上下文">取段</button>
+                  <div class="timeline-actions" role="group" aria-label="时间轴与片段操作">
+                    <button id="loop-range-toggle" class="secondary" type="button" aria-pressed="false" title="循环试听当前选段" disabled>🔁 循环选段</button>
+                    <button id="paste-notes-btn" class="secondary" type="button" title="在播放头位置粘贴已复制片段到当前聚焦轨 (Ctrl+V)" hidden>⎘ 粘贴片段</button>
                   </div>
                   <span id="playback-status" role="status"></span>
                   <p id="music-status" role="status" hidden></p>
@@ -107,6 +107,7 @@
                           <button id="export-vocal-wav" class="dropdown-item" type="button" role="menuitem">⇩ 导出人声 WAV</button>
                         </div>
                       </details>
+                      <button id="editor-arrange-vocal-btn" class="primary lyric-jump-btn" type="button" title="保留当前人声轨，输入风格提示词生成完整伴奏" disabled>✦ 为人声编曲</button>
                       <button id="lyric-studio-toggle" class="secondary lyric-jump-btn" type="button" title="打开独立歌词工坊页面">✎ 歌词工坊 →</button>
                     </div>
                   </div>
@@ -116,14 +117,14 @@
                   <div class="piano-content">
                      <div class="piano-ruler-row">
                        <div class="piano-corner" aria-hidden="true"><span>时间</span><span>琴键</span></div>
-                        <div class="bar-ruler" id="bar-ruler" role="slider" aria-label="播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true" title="点击或拖动定位试听起点">
+                        <div class="bar-ruler" id="bar-ruler" role="slider" aria-label="播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true" title="点击或拖动时间轴定位试听起点（取点）；在下方空白区域滑动可段选">
                           <div class="timeline-strip" aria-hidden="true"></div>
                           <div class="bar-marks" id="bar-marks" aria-hidden="true"></div>
                           <div class="timeline-selection" aria-hidden="true"></div>
                          <div class="playhead playhead-marker" aria-hidden="true"></div>
                        </div>
                      </div>
-                      <div class="piano-note-row"><div class="piano-labels" id="piano-labels"></div><div class="piano-roll" id="piano-roll"><div id="vocal-phrase-strip" class="vocal-phrase-strip" hidden></div><div class="grid-lines" id="grid-lines"></div><div class="timeline-selection" aria-hidden="true"></div><div id="notes-layer"></div><div class="playhead playhead-line" aria-hidden="true"></div></div></div>
+                      <div class="piano-note-row"><div class="piano-labels" id="piano-labels"></div><div class="piano-roll" id="piano-roll"><div id="vocal-phrase-strip" class="vocal-phrase-strip" hidden></div><div class="grid-lines" id="grid-lines"></div><div class="timeline-selection" aria-hidden="true"><span class="range-edge left" data-range-edge="left" title="拖动调整选段起点"></span><span class="range-edge right" data-range-edge="right" title="拖动调整选段终点"></span></div><div class="marquee-selection" aria-hidden="true"></div><div id="notes-layer"></div><div class="playhead playhead-line" aria-hidden="true"></div></div></div>
                   </div>
                   </div>
                   <div id="split-piano-divider" class="split-piano-divider" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="调整上下对照卷帘高度" title="上下拖动调整双屏比例" hidden></div>
@@ -131,7 +132,6 @@
                     <div class="split-pane-header">
                       <span id="split-track-swatch" class="split-track-swatch" aria-hidden="true"></span>
                       <label class="split-track-label">对照轨 <select id="split-track-select" aria-label="选择下方对照轨道"></select></label>
-                      <span class="split-pane-hint">横向时间轴与播放头同步 · 可直接点击编辑</span>
                       <div class="split-pane-actions">
                         <button id="split-swap-btn" class="icon-mini-btn" type="button" title="互换上下两轨">⇅ 互换</button>
                         <button id="split-close-btn" class="icon-mini-btn" type="button" title="关闭分屏对照">✕ 关闭</button>
@@ -143,7 +143,8 @@
                           <div class="piano-labels" id="split-piano-labels"></div>
                           <div class="piano-roll" id="split-piano-roll">
                             <div class="grid-lines" id="split-grid-lines"></div>
-                            <div class="timeline-selection" aria-hidden="true"></div>
+                            <div class="timeline-selection" aria-hidden="true"><span class="range-edge left" data-range-edge="left" title="拖动调整选段起点"></span><span class="range-edge right" data-range-edge="right" title="拖动调整选段终点"></span></div>
+                            <div class="marquee-selection" aria-hidden="true"></div>
                             <div id="split-notes-layer"></div>
                             <div class="playhead playhead-line" aria-hidden="true"></div>
                           </div>
@@ -152,7 +153,7 @@
                     </div>
                   </div>
                 </div>
-               <div class="note-inspector" id="note-inspector"><strong>未选中音符</strong><span>双击空白处添加音符，拖动时吸附八分音符网格。</span></div>
+               <div class="note-inspector" id="note-inspector"><strong>未选中音符</strong></div>
               <div class="note-properties" id="note-properties" hidden>
                 <div class="property-fields">
                   <label>音高 <input data-note-field="pitch" type="number" min="0" max="127" disabled></label>
@@ -242,6 +243,19 @@
                    </div>
                  </div>
               </div>
+              <details id="editor-tips-panel" class="editor-tips-panel">
+                <summary class="editor-tips-summary">
+                  <span class="editor-tips-badge">操作提示</span>
+                  <span id="editor-context-tip">点击时间轴定位起点（取点）；空白处滑动可段选；双击添加音符；Ctrl+滚轮缩放。</span>
+                  <span class="editor-tips-toggle">全部快捷键 ▾</span>
+                </summary>
+                <div class="editor-tips-grid">
+                  <div><strong>取点与段选</strong><span>时间轴点击/拖动：定位试听起点（取点） · 空白区拖动：框选段与音符（按住 <kbd>Alt</kbd> 取消网格吸附） · 拖选区左右边线可微调范围</span></div>
+                  <div><strong>选择与移动</strong><span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>+点击：增减选音符 · <kbd>Ctrl+A</kbd>：全选段内/整轨 · 拖动已选音符：批量上下左右移位 · <kbd>Alt</kbd>+拖动：克隆副本</span></div>
+                  <div><strong>跨轨与剪贴板</strong><span><kbd>Ctrl+C</kbd>/<kbd>X</kbd> 复制剪切 · 切轨或点选分屏轨后在时间轴取点 <kbd>Ctrl+V</kbd> 跨轨粘贴 · <kbd>Ctrl+D</kbd> 顺延复用</span></div>
+                  <div><strong>微调与试听</strong><span><kbd>↑</kbd>/<kbd>↓</kbd> 升降半音（配 <kbd>Shift</kbd> 升降八度） · <kbd>←</kbd>/<kbd>→</kbd> 微移位置 · <kbd>Delete</kbd> 删除 · <kbd>Space</kbd> 试听/循环选段</span></div>
+                </div>
+              </details>
             </div>
             <aside class="ai-dock" aria-labelledby="assistant-title">
               <header class="ai-header"><span class="ai-spark" aria-hidden="true">✦</span><div><h2 id="assistant-title">AI 音乐助手</h2><p>围绕当前项目继续创作</p></div></header>
@@ -252,7 +266,7 @@
               </div>
               <div id="messages" class="messages" role="log" aria-label="创作对话"><p class="empty">描述一段音乐，或告诉助手要怎么修改当前版本。</p></div>
                <form id="composer">
-                 <div id="range-context" hidden><span id="range-context-text" role="status"></span> <button id="clear-range" class="secondary" type="button">清除</button></div>
+                 <div id="range-context" hidden><span id="range-context-text" role="status"></span> <button id="select-range-notes" class="secondary" type="button" title="选中当前聚焦轨道在选段内的全部音符">全选段内</button> <button id="clear-range" class="secondary" type="button">清除</button></div>
                  <details id="chat-chips-details" class="chat-chips-drawer">
                    <summary>✦ 快捷指令</summary>
                    <div id="chat-quick-chips" class="chat-quick-chips" aria-label="快捷指令"></div>
@@ -267,10 +281,15 @@
          <div class="lyric-page">
            <header class="lyric-page-header">
              <div class="lyric-page-track-bar">
+               <div id="lyric-mode-switch" class="lyric-mode-switch" role="tablist" aria-label="歌词工坊模式">
+                 <button id="lyric-mode-draft" class="lyric-mode-btn active" data-lyric-mode="draft" type="button" role="tab" aria-selected="true">① 词稿创作</button>
+                 <button id="lyric-mode-slots" class="lyric-mode-btn" data-lyric-mode="slots" type="button" role="tab" aria-selected="false">② 词音精修</button>
+               </div>
                <label class="lyric-track-picker">人声轨道 <select id="lyric-track-select" disabled></select></label>
                <span id="lyric-bank-badge" class="vocal-bank-badge"></span>
              </div>
              <div class="lyric-page-actions">
+               <button id="lyric-arrange-btn" class="primary" type="button" disabled title="保留当前人声轨，输入风格提示词生成完整伴奏">✦ 为人声编曲</button>
                <button id="lyric-play-track" class="primary" type="button" disabled>▶ 试听整轨</button>
                <button id="lyric-stop-track" class="secondary" type="button" disabled>■ 停止</button>
                <button id="lyric-undo-btn" class="secondary" type="button" title="撤销 (Ctrl+Z)" aria-keyshortcuts="Control+z" disabled>↶ 撤销</button>
@@ -279,31 +298,76 @@
                <button id="lyric-drawer-toggle" class="secondary" type="button" aria-expanded="true">批量 / 查韵 ▾</button>
              </div>
            </header>
-           <div id="lyric-studio-empty" class="lyric-studio-empty" hidden>
-             <p id="lyric-studio-empty-text">当前项目还没有人声轨道。</p>
-             <div class="lyric-empty-actions">
-               <button id="lyric-add-vocal-track" class="primary" type="button">＋ 新建人声轨道</button>
-               <button id="lyric-go-editor" class="secondary" type="button">前往 MIDI 编辑器</button>
-             </div>
+           <div id="lyric-no-project" class="lyric-studio-empty" hidden>
+             <p>请先在左侧选择或新建一个音乐项目。</p>
            </div>
            <div id="lyric-studio-panel" class="lyric-page-body">
              <div class="lyric-page-main">
-               <div class="lyric-studio-toolbar">
-                 <input id="lyric-ai-theme" type="text" maxlength="200" placeholder="输入主题/意境（例如：雨夜重逢、淡雅古风），留空则自由发挥">
-                 <select id="lyric-ai-style" aria-label="作词风格">
-                   <option value="pop">流行抒情</option>
-                   <option value="ancient">古风诗意</option>
-                   <option value="narrative">叙事民谣</option>
-                   <option value="upbeat">轻快活力</option>
-                 </select>
-                 <input id="lyric-ai-rhyme" type="text" maxlength="24" placeholder="目标韵部（可选）">
-                 <label class="checkbox-field"><input id="lyric-ai-sustain" type="checkbox" checked> <span>长音延音(-)</span></label>
-                 <button id="lyric-ai-generate" class="primary" type="button">✦ AI 全自动填词</button>
-                 <button id="lyric-ai-fill-unlocked" class="secondary" type="button" title="保留已锁定句子，AI 补全其余乐句">✦ 续写未锁定句</button>
-               </div>
                <div id="lyric-studio-status" class="lyric-studio-status" role="status"></div>
-               <div id="lyric-assist-popover" class="lyric-assist-popover" hidden></div>
-               <div id="lyric-studio-phrases" class="lyric-studio-phrases"></div>
+               <div id="lyric-draft-panel" class="lyric-draft-panel">
+                 <div class="lyric-studio-toolbar draft-ai-toolbar">
+                   <input id="draft-theme" type="text" maxlength="200" placeholder="主题/意境（例如：雨夜街口、温柔重逢）">
+                   <select id="draft-style" aria-label="词稿风格">
+                     <option value="pop">流行抒情</option>
+                     <option value="ancient">古风诗意</option>
+                     <option value="narrative">叙事民谣</option>
+                     <option value="upbeat">轻快活力</option>
+                   </select>
+                   <input id="draft-rhyme" type="text" maxlength="40" placeholder="目标韵部（可选）">
+                   <button id="draft-ai-generate" class="primary" type="button">✦ AI 写词</button>
+                   <button id="draft-ai-continue" class="secondary" type="button">✦ 续写段落</button>
+                   <button id="draft-ai-polish" class="secondary" type="button">✦ 润色</button>
+                   <button id="draft-insert-template" class="secondary" type="button" title="插入标准主歌/副歌段落模板">主副歌模板</button>
+                 </div>
+                 <textarea id="lyric-draft-textarea" maxlength="4000" placeholder="[主歌]&#10;夜风吹过旧街口&#10;路灯把影子拉长&#10;&#10;[副歌]&#10;如果时间能倒流 -&#10;我想再牵你的手"></textarea>
+                 <div class="draft-footer-bar">
+                   <span id="draft-save-status" class="field-hint" role="status">输入歌词后将自动保存</span>
+                   <div class="draft-footer-actions">
+                     <button id="draft-save-btn" class="secondary" type="button">保存词稿</button>
+                     <button id="compose-vocal-btn" class="primary" type="button">✦ 根据歌词生成人声轨</button>
+                   </div>
+                 </div>
+                 <details id="compose-vocal-options" class="compose-options-drawer">
+                   <summary>⚙ 谱曲参数：调性 · BPM · 音域 · 声库</summary>
+                   <div class="compose-options-grid">
+                     <label>BPM <input id="compose-tempo" type="number" min="40" max="220" step="1" value="90"></label>
+                     <label>调性 <select id="compose-key"><option>C</option><option>Db</option><option>D</option><option>Eb</option><option>E</option><option>F</option><option>F#</option><option>G</option><option>Ab</option><option>A</option><option>Bb</option><option>B</option></select></label>
+                     <label>调式 <select id="compose-scale-mode"><option value="major">大调</option><option value="minor">小调</option></select></label>
+                     <label>拍号 <select id="compose-meter"><option value="4/4">4/4</option><option value="3/4">3/4</option><option value="6/8">6/8</option></select></label>
+                     <label>音域 <select id="compose-range"><option value="female">女声 (C4–G5)</option><option value="male">男声 (C3–G4)</option><option value="soprano">女高音 (E4–C6)</option><option value="alto">女中音 (A3–E5)</option><option value="tenor">男高音 (E3–C5)</option><option value="bass">男低音 (G2–D4)</option></select></label>
+                     <label>旋律感 <select id="compose-feel"><option value="lyrical">抒情连贯</option><option value="narrative">叙事自然</option><option value="rhythmic">轻快切分</option></select></label>
+                     <label>谱曲引擎 <select id="compose-mode"><option value="ai">AI 谱曲优先（不可用时自动兜底）</option><option value="local">仅本地四声快速谱曲</option></select></label>
+                     <label>人声音源 <select id="compose-voice-bank"><option value="">内置实时预览</option></select></label>
+                     <label class="compose-hint-field">补充提示 <input id="compose-hint" type="text" maxlength="200" placeholder="可选：如副歌高亢、起承转合柔和"></label>
+                   </div>
+                 </details>
+                 <div id="draft-analysis-strip" class="draft-analysis-strip" aria-label="分句字数与韵脚预览"></div>
+               </div>
+               <div id="lyric-slots-panel" class="lyric-slots-panel" hidden>
+                 <div id="lyric-studio-empty" class="lyric-studio-empty" hidden>
+                   <p id="lyric-studio-empty-text">当前项目还没有人声轨道。</p>
+                   <div class="lyric-empty-actions">
+                     <button id="lyric-back-to-draft" class="primary" type="button">← 返回词稿写词生曲</button>
+                     <button id="lyric-add-vocal-track" class="secondary" type="button">＋ 新建空白人声轨</button>
+                     <button id="lyric-go-editor" class="secondary" type="button">前往 MIDI 编辑器</button>
+                   </div>
+                 </div>
+                 <div id="lyric-studio-toolbar" class="lyric-studio-toolbar">
+                   <input id="lyric-ai-theme" type="text" maxlength="200" placeholder="输入主题/意境（例如：雨夜重逢、淡雅古风），留空则自由发挥">
+                   <select id="lyric-ai-style" aria-label="作词风格">
+                     <option value="pop">流行抒情</option>
+                     <option value="ancient">古风诗意</option>
+                     <option value="narrative">叙事民谣</option>
+                     <option value="upbeat">轻快活力</option>
+                   </select>
+                   <input id="lyric-ai-rhyme" type="text" maxlength="24" placeholder="目标韵部（可选）">
+                   <label class="checkbox-field"><input id="lyric-ai-sustain" type="checkbox" checked> <span>长音延音(-)</span></label>
+                   <button id="lyric-ai-generate" class="primary" type="button">✦ AI 全自动填词</button>
+                   <button id="lyric-ai-fill-unlocked" class="secondary" type="button" title="保留已锁定句子，AI 补全其余乐句">✦ 续写未锁定句</button>
+                 </div>
+                 <div id="lyric-assist-popover" class="lyric-assist-popover" hidden></div>
+                 <div id="lyric-studio-phrases" class="lyric-studio-phrases"></div>
+               </div>
              </div>
              <aside id="lyric-side-drawer" class="lyric-side-drawer" aria-label="作词辅助工具">
                <div class="lyric-drawer-tabs" role="tablist">
@@ -456,12 +520,38 @@
     <form id="new-project-form" class="settings-form">
       <div class="eyebrow">新建项目</div>
       <h2 id="new-project-dialog-title">创建音乐项目</h2>
+      <div id="new-project-start-mode" class="new-project-mode-switch" role="radiogroup" aria-label="创作起点">
+        <label class="mode-radio-pill"><input type="radio" name="new-project-start" value="editor" checked><span>从旋律 / 编曲开始</span></label>
+        <label class="mode-radio-pill"><input type="radio" name="new-project-start" value="lyrics"><span>从写歌词开始（词 → 曲 → 编曲）</span></label>
+      </div>
       <label>项目名称 <input id="new-project-title" type="text" maxlength="100" required value="我的 MIDI 项目"></label>
-      <label>初始创作提示词（可选）<textarea id="new-project-prompt" maxlength="1000" placeholder="例如：做一段 90 BPM、C 小调、4/4 拍、八小节的 Lo-fi，包含钢琴、贝斯、旋律和鼓。留空则创建空白项目。"></textarea></label>
+      <label><span id="new-project-prompt-label">初始创作提示词（可选）</span><textarea id="new-project-prompt" maxlength="4000" placeholder="例如：做一段 90 BPM、C 小调、4/4 拍、八小节的 Lo-fi，包含钢琴、贝斯、旋律和鼓。留空则创建空白项目。"></textarea></label>
       <small id="new-project-hint" class="field-hint"></small>
       <div class="modal-actions">
         <button id="cancel-new-project" class="secondary" type="button">取消</button>
         <button id="submit-new-project" class="primary" type="submit">创建空白项目</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="vocal-arrange-dialog" class="modal-dialog vocal-arrange-dialog" aria-labelledby="vocal-arrange-title">
+    <form id="vocal-arrange-form" class="settings-form">
+      <div class="eyebrow">围绕人声编曲</div>
+      <h2 id="vocal-arrange-title">输入风格提示词生成伴奏</h2>
+      <p class="field-hint">编曲风格与乐器编制由你的提示词决定；所有人声轨（音符、歌词与调音）将被严格锁定保护。</p>
+      <label>编曲风格提示词
+        <textarea id="vocal-arrange-prompt" maxlength="500" required placeholder="例如：温柔的城市民谣，木吉他分解和弦配轻贝斯与柔和鼓点；或 90 年代港风流行摇滚，主歌钢琴铺底，副歌加入电吉他和弦乐。"></textarea>
+      </label>
+      <div id="vocal-arrange-examples" class="vocal-arrange-examples" aria-label="风格灵感提示"></div>
+      <label class="checkbox-field"><input id="vocal-arrange-replace" type="checkbox" checked> <span>替换已有伴奏轨（严格保留所有人声轨）</span></label>
+      <details id="vocal-arrange-advanced" class="compose-options-drawer">
+        <summary>高级：手动指定乐器（留空则完全由提示词决定）</summary>
+        <div id="vocal-arrange-instruments" class="infill-tracks" role="group" aria-label="手动指定伴奏乐器"></div>
+      </details>
+      <div id="vocal-arrange-chords" class="chord-strip" hidden></div>
+      <small id="vocal-arrange-status" class="field-hint" role="status"></small>
+      <div class="modal-actions">
+        <button id="cancel-vocal-arrange" class="secondary" type="button">取消</button>
+        <button id="submit-vocal-arrange" class="primary" type="submit">✦ 生成编曲草稿</button>
       </div>
     </form>
   </dialog>

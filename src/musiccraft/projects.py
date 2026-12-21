@@ -14,8 +14,58 @@ from threading import RLock
 from typing import Any
 
 
+MAX_LYRICS_DRAFT_CHARS = 4000
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def default_lyrics_draft() -> dict[str, str]:
+    return {
+        "raw_text": "",
+        "theme": "",
+        "style_hint": "pop",
+        "rhyme_scheme": "",
+        "updated_at": "",
+    }
+
+
+def normalize_lyrics_draft(raw: object, *, updated_at: str | None = None) -> dict[str, str]:
+    """Validate and normalize a project-level lyrics draft payload."""
+    base = default_lyrics_draft()
+    if raw is None:
+        if updated_at is not None:
+            base["updated_at"] = updated_at
+        return base
+    if isinstance(raw, str):
+        raw_dict: dict[str, Any] = {"raw_text": raw}
+    elif isinstance(raw, dict):
+        raw_dict = raw
+    else:
+        raise ValueError("词稿数据必须是字符串或 JSON 对象。")
+
+    limits = {
+        "raw_text": (MAX_LYRICS_DRAFT_CHARS, "词稿正文"),
+        "theme": (200, "主题"),
+        "style_hint": (60, "风格提示"),
+        "rhyme_scheme": (40, "韵脚/韵部"),
+        "updated_at": (64, "更新时间"),
+    }
+    for key, (limit, label) in limits.items():
+        if key not in raw_dict or raw_dict[key] is None:
+            continue
+        value = raw_dict[key]
+        if not isinstance(value, str):
+            raise ValueError(f"{label}必须是字符串。")
+        if len(value) > limit:
+            raise ValueError(f"{label}不能超过 {limit} 字。")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError(f"{label}包含无效字符。")
+        base[key] = value
+    if updated_at is not None:
+        base["updated_at"] = updated_at
+    return base
 
 
 @dataclass(frozen=True)
@@ -112,6 +162,9 @@ class ProjectStore:
         """)
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            project_columns = self.connection.execute("PRAGMA table_info(projects)").fetchall()
+            if not any(column["name"] == "lyrics_draft" for column in project_columns):
+                self.connection.execute("ALTER TABLE projects ADD COLUMN lyrics_draft TEXT NOT NULL DEFAULT ''")
             columns = self.connection.execute("PRAGMA table_info(turns)").fetchall()
             if not any(column["name"] == "session_id" for column in columns):
                 self.connection.execute("ALTER TABLE turns ADD COLUMN session_id TEXT REFERENCES sessions(id)")
@@ -138,14 +191,21 @@ class ProjectStore:
                 (name, value),
             )
 
-    def create(self, title: str = "未命名 MIDI 项目") -> Project:
+    def create(self, title: str = "未命名 MIDI 项目", *, lyrics_draft: object = None) -> Project:
         with self.write_lock, self.connection:
-            return self._insert_project(title)
+            return self._insert_project(title, lyrics_draft=lyrics_draft)
 
-    def _insert_project(self, title: str) -> Project:
+    def _insert_project(self, title: str, lyrics_draft: object = None) -> Project:
         now = _now()
         project = Project(str(uuid.uuid4()), title[:100] or "未命名 MIDI 项目", now, now)
-        self.connection.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", tuple(asdict(project).values()))
+        draft_json = ""
+        if lyrics_draft is not None:
+            normalized = normalize_lyrics_draft(lyrics_draft, updated_at=now)
+            draft_json = json.dumps(normalized, ensure_ascii=False)
+        self.connection.execute(
+            "INSERT INTO projects(id, title, created_at, updated_at, lyrics_draft) VALUES (?, ?, ?, ?, ?)",
+            (project.id, project.title, project.created_at, project.updated_at, draft_json),
+        )
         self.connection.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
                                 (project.id, project.id, "默认会话", now))
         return project
@@ -169,13 +229,48 @@ class ProjectStore:
 
     def list(self) -> list[Project]:
         with self.write_lock:
-            rows = self.connection.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            rows = self.connection.execute(
+                "SELECT id, title, created_at, updated_at FROM projects ORDER BY updated_at DESC"
+            ).fetchall()
             return [Project(**dict(row)) for row in rows]
 
     def get(self, project_id: str) -> Project | None:
         with self.write_lock:
-            row = self.connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            row = self.connection.execute(
+                "SELECT id, title, created_at, updated_at FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
             return Project(**dict(row)) if row else None
+
+    def get_lyrics_draft(self, project_id: str) -> dict[str, str] | None:
+        with self.write_lock:
+            row = self.connection.execute(
+                "SELECT lyrics_draft FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            raw = row["lyrics_draft"]
+            if not raw:
+                return default_lyrics_draft()
+            try:
+                parsed = json.loads(raw)
+                return normalize_lyrics_draft(parsed)
+            except (ValueError, TypeError):
+                return default_lyrics_draft()
+
+    def update_lyrics_draft(self, project_id: str, draft: object) -> dict[str, str] | None:
+        now = _now()
+        normalized = normalize_lyrics_draft(draft, updated_at=now)
+        encoded = json.dumps(normalized, ensure_ascii=False)
+        with self.write_lock, self.connection:
+            cursor = self.connection.execute(
+                "UPDATE projects SET lyrics_draft = ?, updated_at = ? WHERE id = ?",
+                (encoded, now, project_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return normalized
 
     def _require_project(self, project_id: str) -> None:
         if self.get(project_id) is None:
@@ -186,11 +281,13 @@ class ProjectStore:
             project = self.get(project_id)
             if not project:
                 return None
+            lyrics_draft = self.get_lyrics_draft(project_id) or default_lyrics_draft()
             sessions = self.sessions(project_id)
             versions = self.connection.execute("SELECT id, version_no, request, created_at FROM versions WHERE project_id = ? ORDER BY version_no", (project_id,)).fetchall()
             latest = self.version(project_id, versions[-1]["version_no"]) if versions else None
         return {
-            "project": asdict(project),
+            "project": {**asdict(project), "lyrics_draft": lyrics_draft},
+            "lyrics_draft": lyrics_draft,
             "sessions": [asdict(session) for session in sessions],
             "versions": [dict(row) for row in versions],
             "latest_version": latest,

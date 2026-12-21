@@ -11,7 +11,9 @@ from .lyrics import align_lyric_tokens
 from .midi import INSTRUMENTS, PITCHED_CHANNELS, PPQ, SCALES, arrange
 from .pitch_contour import CONTOUR_STYLES, generate_track_pitch_envelopes, validate_anchors
 from .planner import KEY_SIGNATURES, MAJOR_KEYS, MAX_NOTES_PER_TRACK, METERS, MINOR_KEYS, PITCHES, STYLES, TRACK_ROLES, MusicPlan
+from .vocal_arrange import arrange_from_vocal, infer_vocal_chords
 from .vocal_compile import segment_vocal_phrases
+from .vocal_compose import compose_vocal_from_lyrics
 from .voice import PITCH_ENVELOPE_SIZE, enforce_vocal_monophony, lyric_pinyin, normalize_ai_vocal_notes, validate_vocal, validate_vocal_tuning
 
 MAX_OPERATIONS = 100
@@ -40,6 +42,8 @@ def apply_edits(
     composer=None,
     timeline_range: dict | None = None,
     voice_banks: list[dict] | None = None,
+    planner=None,
+    lyrics_draft: dict | None = None,
 ) -> tuple[dict, dict]:
     if len(operations) > MAX_OPERATIONS:
         raise EditError("编辑操作数量超过限制。")
@@ -93,7 +97,14 @@ def apply_edits(
                             }
                         score["tracks"] = [existing[role] for role in plan["tracks"]]
                         use_neural()
-                        score = composer.generate_tracks(plan, score, missing)
+                        cond_vocal, bar_degrees = _vocal_condition_hints(plan, score, missing)
+                        score = composer.generate_tracks(
+                            plan,
+                            score,
+                            missing,
+                            condition_on_vocal=cond_vocal,
+                            bar_degrees=bar_degrees,
+                        )
                     else:
                         _sync_tracks(plan, score)
         elif kind == "compose_section":
@@ -154,6 +165,25 @@ def apply_edits(
             _shape_vocal_expression(plan, score, operation)
         elif kind == "draw_pitch_envelope":
             _draw_pitch_envelope(plan, score, operation)
+        elif kind == "compose_vocal_from_lyrics":
+            plan, score = _compose_vocal_from_lyrics_op(
+                plan,
+                score,
+                operation,
+                planner=planner,
+                voice_banks=voice_banks,
+                lyrics_draft=lyrics_draft,
+            )
+        elif kind == "arrange_for_vocal":
+            use_neural()
+            plan, score = _arrange_for_vocal_op(
+                plan,
+                score,
+                operation,
+                composer=composer,
+                planner=planner,
+                lyrics_draft=lyrics_draft,
+            )
         elif kind == "update_note":
             _update_note(score, operation)
         elif kind == "insert_notes":
@@ -754,11 +784,14 @@ def _add_track(plan: dict, score: dict, operation: dict, *, composer=None, use_n
         if composer is not None:
             if use_neural is not None:
                 use_neural()
+            cond_vocal, bar_degrees = (False, None) if instrument == "vocal" else _vocal_condition_hints(plan, score, [role])
             score = composer.generate_tracks(
                 plan,
                 score,
                 [role],
                 allow_vocal_overwrite=(instrument == "vocal"),
+                condition_on_vocal=cond_vocal,
+                bar_degrees=bar_degrees,
             )
         else:
             arrange_role = "melody" if instrument == "vocal" else (role if role in TRACK_ROLES else instrument)
@@ -1833,3 +1866,145 @@ def _articulate_notes(plan: dict, score: dict, operation: dict) -> None:
             if 0 < gap <= max_gap:
                 extend = round(gap * amount / 100.0)
                 note["duration"] = min(length - note["tick"], note["duration"] + extend)
+
+
+def _resolve_voice_bank_id(bank_ref: object, voice_banks: list[dict] | None) -> str | None:
+    if bank_ref is None or bank_ref == "":
+        return None
+    if not isinstance(bank_ref, str):
+        raise EditError("voice_bank 必须是声库 ID 或名称。")
+    cleaned = bank_ref.strip()
+    if voice_banks:
+        ref_lower = cleaned.lower()
+        for bank in voice_banks:
+            if bank.get("id") == cleaned or str(bank.get("name", "")).strip().lower() == ref_lower:
+                return bank["id"]
+    return cleaned
+
+
+def _compose_vocal_from_lyrics_op(
+    plan: dict,
+    score: dict,
+    operation: dict,
+    *,
+    planner=None,
+    voice_banks: list[dict] | None = None,
+    lyrics_draft: dict | None = None,
+) -> tuple[dict, dict]:
+    allowed = {
+        "type", "lyrics", "use_draft", "tempo", "key", "mode", "meter",
+        "style", "vocal_range", "feel", "voice_bank", "track", "compose_mode", "hint",
+    }
+    unexpected = set(operation) - allowed
+    if unexpected:
+        raise EditError(f"compose_vocal_from_lyrics 包含不支持的字段：{', '.join(sorted(unexpected))}。")
+    use_draft = operation.get("use_draft", True)
+    if type(use_draft) is not bool:
+        raise EditError("use_draft 必须是布尔值。")
+    raw_lyrics = operation.get("lyrics")
+    if isinstance(raw_lyrics, str) and raw_lyrics.strip():
+        lyrics_text = raw_lyrics
+    elif use_draft and isinstance(lyrics_draft, dict) and str(lyrics_draft.get("raw_text") or "").strip():
+        lyrics_text = str(lyrics_draft["raw_text"])
+    else:
+        raise EditError("缺少歌词内容：请先在词稿中填写歌词，或在指令中提供歌词。")
+
+    target_track_role = None
+    if operation.get("track") is not None and score:
+        target_track_role = _track(score, operation.get("track"))["role"]
+    voice_bank = _resolve_voice_bank_id(operation.get("voice_bank"), voice_banks) if "voice_bank" in operation else None
+    try:
+        result = compose_vocal_from_lyrics(
+            lyrics_text,
+            plan=plan if score else None,
+            existing_score=score if score else None,
+            planner=planner,
+            compose_mode=str(operation.get("compose_mode") or "ai"),
+            tempo=operation.get("tempo"),
+            key=operation.get("key"),
+            scale_mode=operation.get("mode"),
+            meter=operation.get("meter"),
+            style=operation.get("style"),
+            vocal_range=str(operation.get("vocal_range") or "female"),
+            feel=str(operation.get("feel") or "lyrical"),
+            voice_bank=voice_bank,
+            target_track_role=target_track_role,
+            hint=str(operation.get("hint") or ""),
+        )
+    except ValueError as error:
+        raise EditError(str(error)) from None
+    return result["plan"], result["score"]
+
+
+def _vocal_condition_hints(
+    plan: dict,
+    score: dict,
+    target_roles: list[str],
+) -> tuple[bool, list[int] | None]:
+    """Return (condition_on_vocal, bar_degrees) when generating accompaniment alongside an active vocal track."""
+    target_set = set(target_roles)
+    tracks_by_role = {t["role"]: t for t in score.get("tracks", [])}
+    if any(
+        (tracks_by_role[r].get("instrument") or r) == "vocal"
+        for r in target_set
+        if r in tracks_by_role
+    ):
+        return False, None
+    active_vocal = next(
+        (
+            t for t in score.get("tracks", [])
+            if (t.get("instrument") or t["role"]) == "vocal"
+            and not t.get("muted", False)
+            and t.get("notes")
+        ),
+        None,
+    )
+    if active_vocal is None:
+        return False, None
+    chords = infer_vocal_chords(plan, active_vocal["notes"], ppq=int(score.get("ppq", PPQ)))
+    return True, chords["degrees"]
+
+
+def _arrange_for_vocal_op(
+    plan: dict,
+    score: dict,
+    operation: dict,
+    *,
+    composer=None,
+    planner=None,
+    lyrics_draft: dict | None = None,
+) -> tuple[dict, dict]:
+    if not score:
+        raise EditError("尚未生成乐谱或人声轨，无法围绕人声编曲。")
+    unexpected = set(operation) - {"type", "prompt", "vocal_track", "tracks", "replace_existing"}
+    if unexpected:
+        raise EditError(f"arrange_for_vocal 包含不支持的字段：{', '.join(sorted(unexpected))}。")
+    prompt = operation.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise EditError("arrange_for_vocal 必须提供非空的编曲风格提示词 prompt。")
+    replace_existing = operation.get("replace_existing", True)
+    if type(replace_existing) is not bool:
+        raise EditError("replace_existing 必须是布尔值。")
+    tracks_override = operation.get("tracks")
+    if tracks_override is not None and (
+        not isinstance(tracks_override, list) or any(not isinstance(item, str) for item in tracks_override)
+    ):
+        raise EditError("tracks 必须是乐器 ID 字符串列表。")
+    vocal_role = None
+    if operation.get("vocal_track") is not None:
+        vocal_role = _track(score, operation.get("vocal_track"))["role"]
+    try:
+        result = arrange_from_vocal(
+            plan,
+            score,
+            prompt=prompt,
+            vocal_track_role=vocal_role,
+            tracks_override=tracks_override,
+            replace_existing_accompaniment=replace_existing,
+            lyrics_draft=lyrics_draft,
+            planner=planner,
+            composer=composer,
+        )
+    except ValueError as error:
+        raise EditError(str(error)) from None
+    return result["plan"], result["score"]

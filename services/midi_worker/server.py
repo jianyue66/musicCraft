@@ -257,18 +257,18 @@ def _density_attributes(
             track_attrs[name] = val
 
     if is_drum:
-        assign("bar_note_density", {"low": 0.15, "medium": 0.5, "high": 0.85})
-        assign("note_density", {"low": 0.15, "medium": 0.5, "high": 0.85})
-        assign("silence_proportion", {"low": 0.75, "medium": 0.35, "high": 0.05})
+        assign("bar_note_density", {"low": 0.25, "medium": 0.5, "high": 0.85})
+        assign("note_density", {"low": 0.25, "medium": 0.5, "high": 0.85})
+        assign("silence_proportion", {"low": 0.40, "medium": 0.30, "high": 0.05})
     elif is_vocal:
         # Favor singable monophonic vocal lines over dense polyphonic accompaniment.
         assign("bar_max_polyphony", {"low": 0.0, "medium": 0.0, "high": 0.0})
         assign("max_polyphony", {"low": 0.0, "medium": 0.0, "high": 0.0})
         assign("silence_proportion", {"low": 0.55, "medium": 0.25, "high": 0.08})
     else:
-        assign("bar_max_polyphony", {"low": 0.1, "medium": 0.35, "high": 0.65})
-        assign("max_polyphony", {"low": 0.1, "medium": 0.35, "high": 0.65})
-        assign("silence_proportion", {"low": 0.75, "medium": 0.35, "high": 0.05})
+        assign("bar_max_polyphony", {"low": 0.15, "medium": 0.35, "high": 0.65})
+        assign("max_polyphony", {"low": 0.15, "medium": 0.35, "high": 0.65})
+        assign("silence_proportion", {"low": 0.40, "medium": 0.30, "high": 0.05})
     return track_attrs, bar_attrs
 
 

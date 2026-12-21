@@ -342,11 +342,25 @@ async function startPlayback() {
   stopAudition();
   if (!hasPlayableNotes() || playback || timelineDrag) return;
   const { plan, score } = current;
-  const startTick = playheadTick;
-  if (startTick >= score.length_ticks) {
+  const hasLoopRange = typeof loopRangeEnabled !== "undefined"
+    && loopRangeEnabled
+    && typeof selectedRange !== "undefined"
+    && selectedRange
+    && selectedRange[1] > selectedRange[0];
+  const loopRange = hasLoopRange
+    ? [Math.max(0, selectedRange[0]), Math.min(score.length_ticks, selectedRange[1])]
+    : null;
+  let startTick = playheadTick;
+  if (loopRange && loopRange[1] > loopRange[0]) {
+    if (startTick < loopRange[0] || startTick >= loopRange[1]) {
+      startTick = loopRange[0];
+      setPlayhead(startTick);
+    }
+  } else if (startTick >= score.length_ticks) {
     setPlaybackStatus("已到曲尾，请在时间轴上选择试听位置");
     return;
   }
+  const playbackEndTick = loopRange && loopRange[1] > loopRange[0] ? loopRange[1] : score.length_ticks;
   const Audio = window.AudioContext || window.webkitAudioContext;
   if (!Audio) {
     setPlaybackStatus("当前浏览器不支持试听");
@@ -375,7 +389,7 @@ async function startPlayback() {
     const aiPhraseBuffers = new Map();
     let missingAlias;
     for (const track of score.tracks) {
-      if (track.muted || !isVocalTrack(track) || !track.notes.some((note) => note.tick + note.duration > startTick)) continue;
+      if (track.muted || !isVocalTrack(track) || !track.notes.some((note) => note.tick + note.duration > startTick && note.tick < playbackEndTick)) continue;
       const manifest = track.voice_bank ? await voiceManifest(track.voice_bank).catch(() => null) : null;
       if (playback !== state) return;
       if (manifest) manifests.set(track.voice_bank, manifest);
@@ -438,24 +452,29 @@ async function startPlayback() {
       const aiPhrases = isHqTrack ? (aiPhrasePlans.get(track.id ?? track.role) || []) : [];
       if (isHqTrack) {
         for (const phrase of aiPhrases) {
-          if (!phrase.cached || phrase.end_tick <= startTick) continue;
+          if (!phrase.cached || phrase.end_tick <= startTick || phrase.start_tick >= playbackEndTick) continue;
           const buf = aiPhraseBuffers.get(phrase.hash);
           if (!buf) continue;
           const pStart = Math.max(phrase.start_tick, startTick);
+          const pEnd = Math.min(phrase.end_tick, playbackEndTick);
+          const playDur = Math.max(0, (pEnd - pStart) * secondsPerTick);
+          if (playDur <= 0) continue;
           const offsetSec = Math.max(0, (pStart - phrase.start_tick) * secondsPerTick);
           const when = startTime + (pStart - startTick) * secondsPerTick;
           const src = context.createBufferSource();
           src.buffer = buf;
           src.connect(trackVocalOutput);
-          src.start(when, offsetSec);
+          src.start(when, offsetSec, playDur);
         }
       }
       for (const note of track.notes) {
         const endTick = note.tick + note.duration;
-        if (endTick <= startTick) continue;
+        if (endTick <= startTick || note.tick >= playbackEndTick) continue;
         const noteStart = Math.max(note.tick, startTick);
+        const noteEnd = Math.min(endTick, playbackEndTick);
         const start = startTime + (noteStart - startTick) * secondsPerTick;
-        const duration = (endTick - noteStart) * secondsPerTick;
+        const duration = (noteEnd - noteStart) * secondsPerTick;
+        if (duration <= 0) continue;
         if (isVocalTrack(track)) {
           if (isHqTrack) {
             const coveredByHq = aiPhrases.some((p) => p.cached && aiPhraseBuffers.has(p.hash) && note.tick >= p.start_tick && endTick <= p.end_tick);
@@ -468,11 +487,26 @@ async function startPlayback() {
         }
       }
     }
-    setPlaybackStatus(missingAlias ? `正在试听 · ${missingAlias}` : "正在试听");
+    const baseStatus = loopRange ? "正在循环试听选段" : "正在试听";
+    setPlaybackStatus(missingAlias ? `${baseStatus} · ${missingAlias}` : baseStatus);
     const animate = () => {
       if (playback !== state) return;
       const tick = playbackTick(state);
-      if (tick >= score.length_ticks) {
+      if (tick >= playbackEndTick) {
+        const keepLooping = !!loopRange
+          && typeof loopRangeEnabled !== "undefined"
+          && loopRangeEnabled
+          && typeof selectedRange !== "undefined"
+          && selectedRange
+          && selectedRange[1] > selectedRange[0];
+        if (keepLooping) {
+          const nextStart = Math.max(0, selectedRange[0]);
+          stopPlayback("");
+          setPlayhead(nextStart);
+          revealPlayhead(nextStart);
+          startPlayback();
+          return;
+        }
         stopPlayback(missingAlias ? `试听结束 · ${missingAlias}` : "试听结束");
         setPlayhead(startTick);
         revealPlayhead();
