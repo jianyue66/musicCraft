@@ -4,4 +4,8 @@ __pycache__/
 dist/
 .env
 /voice/
+/voice_cache/
 /data/rhyme/
+.midigpt-venv/
+.voice-venv/
+failed_requests.jsonl

@@ -22,7 +22,7 @@ function rhymeResult(text) {
 }
 
 byId("rhyme-settings").onclick = async () => {
-  selectTab("rhyme");
+  if (!toggleUtilityTab("rhyme")) return;
   try {
     const { departments, source } = await request("/api/rhyme/departments");
     const select = byId("rhyme-department");

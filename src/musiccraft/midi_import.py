@@ -8,8 +8,9 @@ from mido import MidiFile
 from mido.midifiles.meta import KeySignatureError
 
 from .editing import MAX_NOTES_PER_TRACK
+from .instruments import match_gm_program
 from .midi import DRUM_CHANNEL, INSTRUMENTS, PITCHED_CHANNELS, PPQ, MusicScore, Note, Track
-from .planner import METERS, TRACK_ROLES, MusicPlan
+from .planner import METERS, MusicPlan
 
 METADATA_LABELS = {"set_tempo": "速度", "time_signature": "拍号", "key_signature": "调号"}
 
@@ -43,7 +44,8 @@ def decode_midi(data: bytes) -> tuple[MusicPlan, MusicScore]:
 
     warnings = []
     metadata = {}
-    programs = [0] * 16
+    channel_programs = [0] * 16
+    track_programs: dict[tuple[int, int], int] = {}
     active = defaultdict(deque)
     parts = defaultdict(list)
     drum_sources = set()
@@ -60,12 +62,14 @@ def decode_midi(data: bytes) -> tuple[MusicPlan, MusicScore]:
                 if warning not in warnings:
                     warnings.append(warning)
         elif kind == "program_change":
-            programs[message.channel] = message.program
+            track_programs[(track_index, message.channel)] = message.program
+            channel_programs[message.channel] = message.program
         elif kind in {"note_on", "note_off"}:
             channel, pitch = message.channel, message.note
             key = (track_index, channel, pitch)
             if kind == "note_on" and message.velocity:
-                active[key].append((tick, message.velocity, programs[channel]))
+                program = track_programs.get((track_index, channel), channel_programs[channel])
+                active[key].append((tick, message.velocity, program))
                 continue
             starts = active.get(key)
             if not starts:
@@ -116,9 +120,8 @@ def decode_midi(data: bytes) -> tuple[MusicPlan, MusicScore]:
             track_data.append(("drums", name or INSTRUMENTS["drums"][0], notes))
             continue
         program = notes[0][4]
-        instrument = min((role for role in TRACK_ROLES if role != "drums"),
-                         key=lambda role: abs(INSTRUMENTS[role][2] - program))
-        approximate_instruments |= INSTRUMENTS[instrument][2] != program
+        instrument, approximate = match_gm_program(program)
+        approximate_instruments |= approximate
         program_changes |= any(note[4] != program for note in notes)
         name = _track_name(midi.tracks[track_index].name) or f"轨道 {track_index + 1} · 通道 {channel + 1}"
         track_data.append((instrument, name, notes))

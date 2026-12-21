@@ -1,33 +1,42 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>musicCraft</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/voice.js" defer></script><script src="/rhyme.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>musicCraft</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/audio.js" defer></script><script src="/pianoroll.js" defer></script><script src="/instruments.js" defer></script><script src="/voice.js" defer></script><script src="/lyrics.js" defer></script><script src="/rhyme.js" defer></script></head>
 <body>
   <div class="app-shell" id="app-shell">
     <aside class="sidebar">
       <div class="brand"><span class="brand-mark">♪</span><span class="brand-name">musicCraft</span><button id="collapse-sidebar" class="icon-button" title="收起侧栏">‹</button></div>
-      <div class="sidebar-actions">
+      <div class="sidebar-primary-actions">
         <button id="new-project" class="new-project">＋ 新建项目</button>
-        <button id="import-midi" class="settings-link" type="button" aria-label="导入 MIDI" title="导入 MIDI"><span aria-hidden="true">⇧</span> <span class="settings-link-label">导入 MIDI</span></button>
-        <button id="remote-model-settings" class="settings-link" type="button" aria-label="远程模型" aria-controls="tab-settings" aria-expanded="false" title="远程模型"><span aria-hidden="true">⚙</span> <span class="settings-link-label">远程模型</span></button>
-        <button id="voice-library-settings" class="settings-link" type="button" aria-label="音源管理" aria-controls="tab-voices" aria-expanded="false" title="音源管理"><span aria-hidden="true">♫</span> <span class="settings-link-label">音源管理</span></button>
-        <button id="rhyme-settings" class="settings-link" type="button" aria-label="中华新韵" aria-controls="tab-rhyme" aria-expanded="false" title="中华新韵"><span aria-hidden="true">韵</span> <span class="settings-link-label">中华新韵</span></button>
+        <button id="import-midi" class="secondary import-midi-btn" type="button" aria-label="导入 MIDI" title="导入 MIDI">⇧ 导入</button>
       </div>
       <input id="midi-file" type="file" accept=".mid,.midi,audio/midi,audio/x-midi" hidden>
       <div class="side-label">我的项目</div><nav id="project-list" class="project-list"></nav>
-       <div class="sidebar-foot"><span class="status-dot"></span> 远程模型 <small id="remote-connection-status">未配置</small></div>
+      <div class="sidebar-utils" role="group" aria-label="资源与设置">
+        <button id="remote-model-settings" class="settings-link" type="button" aria-label="模型设置" aria-controls="tab-settings" aria-expanded="false" title="模型设置"><span aria-hidden="true">⚙</span><span class="settings-link-label">模型</span></button>
+        <button id="instrument-library-settings" class="settings-link" type="button" aria-label="乐器库" aria-controls="tab-instruments" aria-expanded="false" title="乐器库"><span aria-hidden="true">♪</span><span class="settings-link-label">乐器</span></button>
+        <button id="voice-library-settings" class="settings-link" type="button" aria-label="音源管理" aria-controls="tab-voices" aria-expanded="false" title="音源管理"><span aria-hidden="true">♫</span><span class="settings-link-label">音源</span></button>
+        <button id="rhyme-settings" class="settings-link" type="button" aria-label="中华新韵" aria-controls="tab-rhyme" aria-expanded="false" title="中华新韵"><span aria-hidden="true">韵</span><span class="settings-link-label">韵书</span></button>
+      </div>
+       <div class="sidebar-foot">
+         <div class="foot-row" id="remote-foot"><span class="status-dot"></span> 远程模型 <small id="remote-connection-status">未配置</small></div>
+         <div class="foot-row" id="local-foot"><span class="status-dot"></span> 本地音乐 <small id="local-connection-status">检测中</small></div>
+       </div>
     </aside>
     <main class="workspace">
       <header class="topbar">
         <button id="expand-sidebar" class="icon-button" title="展开侧栏">☰</button>
         <div id="project-breadcrumb" class="breadcrumb"><span>项目</span><b>/</b><strong id="project-title">选择一个项目</strong></div>
-        <div id="page-breadcrumb" class="breadcrumb" hidden><strong id="page-title"></strong></div>
+        <div id="page-breadcrumb" class="breadcrumb" hidden><button id="back-to-project" class="secondary back-button" type="button">← 返回项目</button><strong id="page-title"></strong></div>
         <div class="top-actions"><span id="status" role="status"></span></div>
       </header>
-      <div id="project-tabs" class="tabs" role="tablist"><button class="tab active" data-tab="editor" role="tab">MIDI 编辑器</button><button class="tab" data-tab="details" role="tab">项目详情</button><button class="tab" data-tab="history" role="tab">版本历史</button></div>
+      <div id="project-tabs" class="tabs" role="tablist"><button class="tab active" data-tab="editor" role="tab">MIDI 编辑器</button><button class="tab" data-tab="lyrics" role="tab">✎ 歌词工坊</button><button class="tab" data-tab="details" role="tab">项目详情</button><button class="tab" data-tab="history" role="tab">版本历史</button></div>
        <section class="tab-panel active" id="tab-editor" role="tabpanel">
          <div class="editor-workspace">
             <aside id="track-panel" class="track-list" aria-label="轨道">
-              <div class="track-list-title">轨道</div>
+              <div class="track-panel-head">
+                <div class="track-list-title">轨道</div>
+                <button id="toggle-all-tracks" class="icon-mini-btn" type="button" title="展开全部轨道" aria-label="展开或收起全部轨道" disabled>▾ 展开</button>
+              </div>
               <div class="track-controls" role="group" aria-label="轨道编辑">
                 <button id="add-track" class="secondary" type="button" aria-label="新增轨道" disabled>＋ 新增</button>
                 <button id="remove-track" class="secondary danger-button" type="button" aria-label="删除选中轨道" title="删除选中轨道" disabled>删除</button>
@@ -37,57 +46,195 @@
               <div id="track-divider" role="separator" tabindex="0" aria-label="调整轨道栏宽度" aria-orientation="vertical" aria-controls="track-panel" title="左右拖动调整轨道栏宽度"></div>
               <div class="editor-center">
                 <div class="editor-toolbar" role="group" aria-label="MIDI 编辑器工具栏">
-                  <button id="play" class="primary" type="button" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>▶ 试听</button>
-                  <button id="stop" class="secondary" type="button" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>■ 停止</button>
-                  <a id="download" class="secondary" role="link" aria-disabled="true" download="musiccraft.mid">下载 MIDI</a>
-                  <button id="save-project" class="secondary" type="button" title="保存 MIDI 修改" disabled>保存</button>
-                  <span id="playback-status" role="status"></span>
+                  <div class="toolbar-transport">
+                    <button id="play" class="primary" type="button" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>▶ 试听</button>
+                    <button id="stop" class="secondary" type="button" title="空格键：试听 / 停止" aria-keyshortcuts="Space" disabled>■ 停止</button>
+                    <button id="undo-edit" class="secondary" type="button" title="撤销 (Ctrl+Z)" aria-keyshortcuts="Control+z" disabled>↶ 撤销</button>
+                    <button id="redo-edit" class="secondary" type="button" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" aria-keyshortcuts="Control+y Control+Shift+z" disabled>↷ 重做</button>
+                    <button id="save-project" class="secondary" type="button" title="保存修改为新版本" disabled>保存</button>
+                    <a id="download" class="secondary" role="link" aria-disabled="true" download="musiccraft.mid" title="导出标准 MIDI 文件">导出</a>
+                  </div>
+                  <div class="toolbar-music-props" id="music-properties" aria-label="音乐属性">
+                    <label title="速度（BPM，40–220）">BPM <input id="music-tempo" type="number" min="40" max="220" step="1" disabled></label>
+                    <label title="拍号">拍号 <select id="music-meter" disabled><option>3/4</option><option>4/4</option><option>6/8</option></select></label>
+                    <label title="小节数（1–32）">小节 <input id="music-bars" type="number" min="1" max="32" step="1" disabled></label>
+                    <details id="score-warnings-wrap" class="warnings-popover" hidden>
+                      <summary title="查看乐谱提示">⚠ <span id="score-warnings-count">0</span></summary>
+                      <ul id="score-warnings" aria-label="乐谱提示"></ul>
+                    </details>
+                  </div>
                   <div class="timeline-mode" role="group" aria-label="时间轴模式">
-                    <button id="timeline-point" class="secondary" type="button" aria-pressed="true">取点模式</button>
-                    <button id="timeline-range" class="secondary" type="button" aria-pressed="false">取段模式</button>
+                    <button id="timeline-point" class="secondary" type="button" aria-pressed="true" title="点击时间轴定位播放起点">取点</button>
+                    <button id="timeline-range" class="secondary" type="button" aria-pressed="false" title="框选小节范围用于 AI 重绘或对话上下文">取段</button>
+                  </div>
+                  <span id="playback-status" role="status"></span>
+                  <p id="music-status" role="status" hidden></p>
+                </div>
+                <div id="infill-panel" class="infill-panel" hidden>
+                  <div class="properties-heading">
+                    <strong id="infill-bars-preview">AI 选区重绘</strong>
+                    <span id="infill-status" role="status"></span>
+                  </div>
+                  <div class="infill-row">
+                    <span class="infill-label">目标轨道</span>
+                    <div id="infill-tracks" class="infill-tracks" role="group" aria-label="重绘目标轨道"></div>
+                  </div>
+                  <p id="infill-vocal-warning" class="warnings" hidden>已勾选人声轨：重绘将清空所选小节内的歌词、拼音与音高包络数据。</p>
+                  <div class="infill-actions">
+                    <label id="infill-density-wrap">密度 <select id="infill-density"><option value="auto">自动</option><option value="low">稀疏</option><option value="medium">适中</option><option value="high">密集</option></select></label>
+                    <label>创意度 <input id="infill-temperature" type="number" min="0.5" max="1.5" step="0.1" value="1.0"></label>
+                    <button id="run-infill" class="primary" type="button">✦ AI 重绘选区</button>
                   </div>
                 </div>
-                <div class="editor-layout" id="piano-roll-wrap" aria-label="钢琴卷帘窗">
-                <div class="piano-content">
-                   <div class="piano-ruler-row">
-                     <div class="piano-corner" aria-hidden="true"><span>时间</span><span>琴键</span></div>
-                      <div class="bar-ruler" id="bar-ruler" role="slider" aria-label="播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true" title="点击或拖动定位试听起点">
-                        <div class="timeline-strip" aria-hidden="true"></div>
-                        <div class="bar-marks" id="bar-marks" aria-hidden="true"></div>
-                        <div class="timeline-selection" aria-hidden="true"></div>
-                       <div class="playhead playhead-marker" aria-hidden="true"></div>
-                     </div>
-                   </div>
-                    <div class="piano-note-row"><div class="piano-labels" id="piano-labels"></div><div class="piano-roll" id="piano-roll"><div class="grid-lines" id="grid-lines"></div><div class="timeline-selection" aria-hidden="true"></div><div id="notes-layer"></div><div class="playhead playhead-line" aria-hidden="true"></div></div></div>
+                <div id="vocal-quickbar" class="vocal-quickbar" hidden>
+                  <div class="vocal-quickbar-row">
+                    <span id="vocal-bank-badge" class="vocal-bank-badge"></span>
+                    <div id="vocal-mode-switch" class="vocal-mode-switch" role="group" aria-label="人声试听模式">
+                      <button id="vocal-mode-realtime" class="secondary" type="button" aria-pressed="true" title="零延迟实时合成预览">⚡ 实时</button>
+                      <button id="vocal-mode-ai" class="secondary" type="button" aria-pressed="false" title="高清分段渲染（DiffSinger AI）">✦ AI 精唱</button>
+                    </div>
+                    <span id="vocal-phrase-summary" class="vocal-phrase-summary" hidden></span>
+                    <button id="vocal-render-btn" class="primary" type="button" hidden>✦ 渲染</button>
+                    <button id="vocal-open-voices" class="secondary" type="button" hidden>管理音源</button>
+                    <div class="vocal-quickbar-actions">
+                      <details id="vocal-tools-menu" class="dropdown-menu">
+                        <summary class="secondary">人声工具 ▾</summary>
+                        <div class="dropdown-panel" role="menu">
+                          <button id="vocal-transpose-up" class="dropdown-item" type="button" role="menuitem" title="整轨上移一个八度 (+12 半音)">↑ 整轨 +1 八度</button>
+                          <button id="vocal-transpose-down" class="dropdown-item" type="button" role="menuitem" title="整轨下移一个八度 (-12 半音)">↓ 整轨 -1 八度</button>
+                          <button id="vocal-fx-toggle" class="dropdown-item" type="button" role="menuitemcheckbox" aria-pressed="true" title="开关人声清晰度 EQ、压缩与轻度混响">✦ 混响 / EQ 润色</button>
+                          <hr class="dropdown-sep">
+                          <button id="export-vocal-wav" class="dropdown-item" type="button" role="menuitem">⇩ 导出人声 WAV</button>
+                        </div>
+                      </details>
+                      <button id="lyric-studio-toggle" class="secondary lyric-jump-btn" type="button" title="打开独立歌词工坊页面">✎ 歌词工坊 →</button>
+                    </div>
+                  </div>
                 </div>
-              </div>
+                <div id="piano-roll-stack" class="piano-roll-stack">
+                  <div class="editor-layout" id="piano-roll-wrap" aria-label="钢琴卷帘窗">
+                  <div class="piano-content">
+                     <div class="piano-ruler-row">
+                       <div class="piano-corner" aria-hidden="true"><span>时间</span><span>琴键</span></div>
+                        <div class="bar-ruler" id="bar-ruler" role="slider" aria-label="播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-disabled="true" title="点击或拖动定位试听起点">
+                          <div class="timeline-strip" aria-hidden="true"></div>
+                          <div class="bar-marks" id="bar-marks" aria-hidden="true"></div>
+                          <div class="timeline-selection" aria-hidden="true"></div>
+                         <div class="playhead playhead-marker" aria-hidden="true"></div>
+                       </div>
+                     </div>
+                      <div class="piano-note-row"><div class="piano-labels" id="piano-labels"></div><div class="piano-roll" id="piano-roll"><div id="vocal-phrase-strip" class="vocal-phrase-strip" hidden></div><div class="grid-lines" id="grid-lines"></div><div class="timeline-selection" aria-hidden="true"></div><div id="notes-layer"></div><div class="playhead playhead-line" aria-hidden="true"></div></div></div>
+                  </div>
+                  </div>
+                  <div id="split-piano-divider" class="split-piano-divider" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="调整上下对照卷帘高度" title="上下拖动调整双屏比例" hidden></div>
+                  <div id="split-piano-pane" class="split-piano-pane" aria-label="下方对照钢琴卷帘" hidden>
+                    <div class="split-pane-header">
+                      <span id="split-track-swatch" class="split-track-swatch" aria-hidden="true"></span>
+                      <label class="split-track-label">对照轨 <select id="split-track-select" aria-label="选择下方对照轨道"></select></label>
+                      <span class="split-pane-hint">横向时间轴与播放头同步 · 可直接点击编辑</span>
+                      <div class="split-pane-actions">
+                        <button id="split-swap-btn" class="icon-mini-btn" type="button" title="互换上下两轨">⇅ 互换</button>
+                        <button id="split-close-btn" class="icon-mini-btn" type="button" title="关闭分屏对照">✕ 关闭</button>
+                      </div>
+                    </div>
+                    <div class="editor-layout split-piano-layout" id="split-piano-wrap">
+                      <div class="piano-content">
+                        <div class="piano-note-row">
+                          <div class="piano-labels" id="split-piano-labels"></div>
+                          <div class="piano-roll" id="split-piano-roll">
+                            <div class="grid-lines" id="split-grid-lines"></div>
+                            <div class="timeline-selection" aria-hidden="true"></div>
+                            <div id="split-notes-layer"></div>
+                            <div class="playhead playhead-line" aria-hidden="true"></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
                <div class="note-inspector" id="note-inspector"><strong>未选中音符</strong><span>双击空白处添加音符，拖动时吸附八分音符网格。</span></div>
-              <div class="note-properties" id="note-properties">
-                <div class="properties-heading"><strong>音符属性</strong><span>开始时间和时长可精确到 tick。</span></div>
+              <div class="note-properties" id="note-properties" hidden>
                 <div class="property-fields">
                   <label>音高 <input data-note-field="pitch" type="number" min="0" max="127" disabled></label>
-                  <label>开始时间 <input data-note-field="tick" type="number" min="0" step="1" disabled></label>
+                  <label>开始 <input data-note-field="tick" type="number" min="0" step="1" disabled></label>
                   <label>时长 <input data-note-field="duration" type="number" min="1" step="1" disabled></label>
                    <label>力度 <input data-note-field="velocity" type="number" min="1" max="127" disabled></label>
                  </div>
-                 <div class="property-fields vocal-fields" id="vocal-properties" hidden>
-                   <label>歌词 / 音素 <input data-vocal-field="lyric" type="text" maxlength="100" list="voice-aliases"></label>
-                   <label>读音 / 拼音 <input data-vocal-field="pinyin" type="text" maxlength="100" placeholder="留空自动生成"></label>
-                   <datalist id="voice-aliases"></datalist>
-                   <label>音高偏移（音分） <input data-vocal-field="cents" type="number" min="-1200" max="1200" step="any"></label>
-                   <label>音量（%） <input data-vocal-field="volume" type="number" min="0" max="200" step="any"></label>
-                   <label>起始滑音（音分） <input data-vocal-field="glide_in" type="number" min="-1200" max="1200" step="any"></label>
-                   <label>结束滑音（音分） <input data-vocal-field="glide_out" type="number" min="-1200" max="1200" step="any"></label>
-                   <label>颤音深度（音分） <input data-vocal-field="vibrato_depth" type="number" min="0" max="200" step="any"></label>
-                   <label>颤音频率（Hz） <input data-vocal-field="vibrato_rate" type="number" min="0" max="12" step="any"></label>
-                   <div class="pitch-envelope">
-                     <div class="properties-heading"><strong>音高包络</strong><button id="reset-pitch-envelope" class="secondary" type="button">重置曲线</button></div>
-                     <p>按住鼠标绘制；横轴为音符时长，纵轴为相对音高（音分）。</p>
+                 <div class="vocal-workbench" id="vocal-properties" hidden>
+                   <div class="vocal-inspector-tabs" role="tablist" aria-label="人声音符调音分类">
+                     <button type="button" class="vocal-tab-btn active" data-vocal-tab="lyrics" role="tab" aria-selected="true">基础与歌词</button>
+                     <button type="button" class="vocal-tab-btn" data-vocal-tab="expression" role="tab" aria-selected="false">唱腔表情</button>
+                     <button type="button" class="vocal-tab-btn" data-vocal-tab="envelope" role="tab" aria-selected="false">音高包络</button>
+                     <div class="vocal-nav-actions">
+                       <button id="vocal-prev-note" class="secondary" type="button" title="上一个音符">← 上一音</button>
+                       <button id="vocal-next-note" class="secondary" type="button" title="下一个音符（歌词框内按 Tab 也可切换）">下一音 →</button>
+                       <button id="vocal-preview-note" class="primary" type="button" title="试听当前人声音符的歌词与调音">▶ 试听此音</button>
+                     </div>
+                   </div>
+                   <div class="vocal-card" id="vocal-card-lyrics" data-vocal-panel="lyrics">
+                     <div class="properties-heading">
+                       <div class="vocal-heading-left">
+                         <strong>歌词与读音</strong>
+                         <span id="vocal-rhyme-badge" class="rhyme-pill" hidden></span>
+                         <span id="vocal-sample-status" class="vocal-sample-badge" hidden></span>
+                       </div>
+                     </div>
+                     <div class="property-fields vocal-lyrics-fields">
+                       <label>歌词 / 音素 <input data-vocal-field="lyric" type="text" maxlength="100" list="voice-aliases" placeholder="输入汉字或音素，Tab 跳下一音"></label>
+                       <label>读音 / 拼音 <input data-vocal-field="pinyin" type="text" maxlength="100" placeholder="留空自动生成"></label>
+                       <datalist id="voice-aliases"></datalist>
+                     </div>
+                   </div>
+                   <div class="vocal-card" id="vocal-card-expression" data-vocal-panel="expression" hidden>
+                     <div class="properties-heading">
+                       <strong>唱腔与表情</strong>
+                       <button id="reset-vocal-tuning" class="secondary" type="button">重置调音</button>
+                     </div>
+                     <div class="vocal-sliders-grid">
+                       <label class="vocal-slider-field"><span>音高偏移（音分）</span><div class="vocal-slider-row"><input data-vocal-slider="cents" type="range" min="-1200" max="1200" step="5"><input data-vocal-field="cents" type="number" min="-1200" max="1200" step="any"></div></label>
+                       <label class="vocal-slider-field"><span>音量（%）</span><div class="vocal-slider-row"><input data-vocal-slider="volume" type="range" min="0" max="200" step="1"><input data-vocal-field="volume" type="number" min="0" max="200" step="any"></div></label>
+                       <label class="vocal-slider-field"><span>起始滑音（音分）</span><div class="vocal-slider-row"><input data-vocal-slider="glide_in" type="range" min="-1200" max="1200" step="5"><input data-vocal-field="glide_in" type="number" min="-1200" max="1200" step="any"></div></label>
+                       <label class="vocal-slider-field"><span>结束滑音（音分）</span><div class="vocal-slider-row"><input data-vocal-slider="glide_out" type="range" min="-1200" max="1200" step="5"><input data-vocal-field="glide_out" type="number" min="-1200" max="1200" step="any"></div></label>
+                       <label class="vocal-slider-field"><span>颤音深度（音分）</span><div class="vocal-slider-row"><input data-vocal-slider="vibrato_depth" type="range" min="0" max="200" step="1"><input data-vocal-field="vibrato_depth" type="number" min="0" max="200" step="any"></div></label>
+                       <label class="vocal-slider-field"><span>颤音频率（Hz）</span><div class="vocal-slider-row"><input data-vocal-slider="vibrato_rate" type="range" min="0" max="12" step="0.1"><input data-vocal-field="vibrato_rate" type="number" min="0" max="12" step="any"></div></label>
+                     </div>
+                   </div>
+                   <div class="vocal-card pitch-envelope" id="vocal-card-envelope" data-vocal-panel="envelope" hidden>
+                     <div class="properties-heading">
+                       <strong>音高包络</strong>
+                       <div class="vocal-presets" role="group" aria-label="包络预设">
+                         <button class="secondary" type="button" data-envelope-preset="flat">平直</button>
+                         <button class="secondary" type="button" data-envelope-preset="rise">上滑</button>
+                         <button class="secondary" type="button" data-envelope-preset="fall">落音</button>
+                         <button class="secondary" type="button" data-envelope-preset="vibrato">渐颤</button>
+                         <button id="reset-pitch-envelope" class="secondary" type="button">重置曲线</button>
+                       </div>
+                     </div>
+                     <div class="ai-envelope-bar">
+                       <select id="ai-envelope-scope" aria-label="AI 包络范围">
+                         <option value="phrase" selected>当前乐句</option>
+                         <option value="note">当前音符</option>
+                         <option value="track">整轨人声</option>
+                       </select>
+                       <select id="ai-envelope-style" aria-label="AI 包络风格">
+                         <option value="natural" selected>自然连唱</option>
+                         <option value="ballad">抒情叹息</option>
+                         <option value="cry">哭腔泣音</option>
+                         <option value="rnb">R&amp;B 转音</option>
+                         <option value="opera">戏腔韵味</option>
+                       </select>
+                       <label class="ai-envelope-intensity">强度 <input id="ai-envelope-intensity" type="range" min="0.3" max="1.8" step="0.1" value="1.0"><span id="ai-envelope-intensity-val">1.0x</span></label>
+                       <input id="ai-envelope-hint" type="text" maxlength="120" placeholder="可选指令（如：尾音哭腔下坠）">
+                       <button id="ai-generate-envelope" class="primary" type="button">✦ AI 画包络</button>
+                       <span id="ai-envelope-status" class="ai-envelope-status" aria-live="polite"></span>
+                     </div>
+                     <p>按住鼠标绘制手绘曲线；浅蓝虚线为叠加音分偏移、滑音与颤音后的实际走势。</p>
                      <div class="pitch-envelope-chart">
                        <div class="pitch-envelope-scale" aria-hidden="true"><span>+1200</span><span>0</span><span>−1200</span></div>
                        <svg id="pitch-envelope-plot" viewBox="0 0 64 48" preserveAspectRatio="none" aria-label="音高包络绘制区，范围为正负 1200 音分">
                          <path class="pitch-envelope-grid" d="M16 0V48 M32 0V48 M48 0V48 M0 12H64 M0 36H64" />
                          <path class="pitch-envelope-zero" d="M0 24H64" />
+                         <polyline id="pitch-envelope-composite" class="pitch-envelope-composite" />
                          <polyline id="pitch-envelope-line" />
                        </svg>
                      </div>
@@ -95,34 +242,99 @@
                    </div>
                  </div>
               </div>
-              <div class="music-properties" id="music-properties">
-                <div class="properties-heading"><strong>音乐属性</strong><span>试听即时生效，保存后生成新版本。</span></div>
-                <div class="property-fields music-property-fields">
-                  <label>速度（BPM） <input id="music-tempo" type="number" min="40" max="220" step="1" disabled></label>
-                  <label>拍号 <select id="music-meter" disabled><option>3/4</option><option>4/4</option><option>6/8</option></select></label>
-                  <label>小节数 <input id="music-bars" type="number" min="1" max="32" step="1" disabled></label>
-                </div>
-                 <p id="music-status" role="status" hidden></p>
-                 <ul id="score-warnings" hidden aria-label="乐谱提示"></ul>
-              </div>
             </div>
             <aside class="ai-dock" aria-labelledby="assistant-title">
               <header class="ai-header"><span class="ai-spark" aria-hidden="true">✦</span><div><h2 id="assistant-title">AI 音乐助手</h2><p>围绕当前项目继续创作</p></div></header>
               <div class="session-bar">
-                <label for="chat-session">会话</label>
-                <select id="chat-session" disabled></select>
-                <button id="new-session" class="secondary" type="button" disabled>新建</button>
-                <button id="rename-session" class="secondary" type="button" disabled>重命名</button>
+                <select id="chat-session" aria-label="选择会话" disabled></select>
+                <button id="new-session" class="secondary" type="button" title="新建会话" aria-label="新建会话" disabled>＋</button>
+                <button id="rename-session" class="secondary" type="button" title="重命名会话" aria-label="重命名会话" disabled>✎</button>
               </div>
               <div id="messages" class="messages" role="log" aria-label="创作对话"><p class="empty">描述一段音乐，或告诉助手要怎么修改当前版本。</p></div>
                <form id="composer">
-                 <label for="prompt">创作指令</label>
                  <div id="range-context" hidden><span id="range-context-text" role="status"></span> <button id="clear-range" class="secondary" type="button">清除</button></div>
-                <textarea id="prompt" maxlength="1000" placeholder="例如：把第二小节的旋律升高一个八度" aria-describedby="chat-keyboard-hint" required></textarea>
-                <small id="chat-keyboard-hint" class="field-hint">Enter 发送 · Shift + Enter 换行</small>
+                 <details id="chat-chips-details" class="chat-chips-drawer">
+                   <summary>✦ 快捷指令</summary>
+                   <div id="chat-quick-chips" class="chat-quick-chips" aria-label="快捷指令"></div>
+                 </details>
+                <textarea id="prompt" maxlength="1000" placeholder="输入创作或修改指令（Enter 发送 · Shift+Enter 换行）" aria-label="创作指令" required></textarea>
                 <div class="composer-actions"><span id="chat-status" role="status"></span><button id="generate" type="submit" disabled>发送 <span aria-hidden="true">↑</span></button></div>
               </form>
             </aside>
+         </div>
+       </section>
+       <section class="tab-panel" id="tab-lyrics" role="tabpanel" hidden>
+         <div class="lyric-page">
+           <header class="lyric-page-header">
+             <div class="lyric-page-track-bar">
+               <label class="lyric-track-picker">人声轨道 <select id="lyric-track-select" disabled></select></label>
+               <span id="lyric-bank-badge" class="vocal-bank-badge"></span>
+             </div>
+             <div class="lyric-page-actions">
+               <button id="lyric-play-track" class="primary" type="button" disabled>▶ 试听整轨</button>
+               <button id="lyric-stop-track" class="secondary" type="button" disabled>■ 停止</button>
+               <button id="lyric-undo-btn" class="secondary" type="button" title="撤销 (Ctrl+Z)" aria-keyshortcuts="Control+z" disabled>↶ 撤销</button>
+               <button id="lyric-redo-btn" class="secondary" type="button" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" aria-keyshortcuts="Control+y Control+Shift+z" disabled>↷ 重做</button>
+               <button id="lyric-save-btn" class="secondary" type="button" disabled>保存</button>
+               <button id="lyric-drawer-toggle" class="secondary" type="button" aria-expanded="true">批量 / 查韵 ▾</button>
+             </div>
+           </header>
+           <div id="lyric-studio-empty" class="lyric-studio-empty" hidden>
+             <p id="lyric-studio-empty-text">当前项目还没有人声轨道。</p>
+             <div class="lyric-empty-actions">
+               <button id="lyric-add-vocal-track" class="primary" type="button">＋ 新建人声轨道</button>
+               <button id="lyric-go-editor" class="secondary" type="button">前往 MIDI 编辑器</button>
+             </div>
+           </div>
+           <div id="lyric-studio-panel" class="lyric-page-body">
+             <div class="lyric-page-main">
+               <div class="lyric-studio-toolbar">
+                 <input id="lyric-ai-theme" type="text" maxlength="200" placeholder="输入主题/意境（例如：雨夜重逢、淡雅古风），留空则自由发挥">
+                 <select id="lyric-ai-style" aria-label="作词风格">
+                   <option value="pop">流行抒情</option>
+                   <option value="ancient">古风诗意</option>
+                   <option value="narrative">叙事民谣</option>
+                   <option value="upbeat">轻快活力</option>
+                 </select>
+                 <input id="lyric-ai-rhyme" type="text" maxlength="24" placeholder="目标韵部（可选）">
+                 <label class="checkbox-field"><input id="lyric-ai-sustain" type="checkbox" checked> <span>长音延音(-)</span></label>
+                 <button id="lyric-ai-generate" class="primary" type="button">✦ AI 全自动填词</button>
+                 <button id="lyric-ai-fill-unlocked" class="secondary" type="button" title="保留已锁定句子，AI 补全其余乐句">✦ 续写未锁定句</button>
+               </div>
+               <div id="lyric-studio-status" class="lyric-studio-status" role="status"></div>
+               <div id="lyric-assist-popover" class="lyric-assist-popover" hidden></div>
+               <div id="lyric-studio-phrases" class="lyric-studio-phrases"></div>
+             </div>
+             <aside id="lyric-side-drawer" class="lyric-side-drawer" aria-label="作词辅助工具">
+               <div class="lyric-drawer-tabs" role="tablist">
+                 <button type="button" class="lyric-drawer-tab active" data-lyric-drawer="batch" role="tab" aria-selected="true">批量贴词</button>
+                 <button type="button" class="lyric-drawer-tab" data-lyric-drawer="rhyme" role="tab" aria-selected="false">查韵助手</button>
+               </div>
+               <div id="vocal-batch-panel" class="vocal-batch-panel" data-lyric-drawer-panel="batch">
+                 <textarea id="vocal-batch-text" maxlength="1000" placeholder="输入或粘贴歌词，例如：春风吹落花，- 明月照人家（按汉字逐音符填入，'-' 或 'ー' 表示延音）"></textarea>
+                 <div class="vocal-batch-controls">
+                   <label>起始位置 <select id="vocal-batch-scope"><option value="all">整轨音符</option><option value="from-selected">从当前选中音符起</option></select></label>
+                   <label class="checkbox-field"><input id="vocal-batch-overwrite" type="checkbox" checked> <span>覆盖已有歌词</span></label>
+                 </div>
+                 <div class="vocal-batch-footer">
+                   <button id="clear-vocal-lyrics" class="secondary danger-button" type="button">清空歌词</button>
+                   <button id="apply-vocal-batch" class="primary" type="button">填入音符</button>
+                 </div>
+                 <span id="vocal-batch-status" role="status"></span>
+               </div>
+               <div id="lyric-rhyme-panel" class="lyric-rhyme-panel" data-lyric-drawer-panel="rhyme" hidden>
+                 <form id="lyric-rhyme-search" class="lyric-rhyme-form">
+                   <input id="lyric-rhyme-char" type="text" maxlength="4" required placeholder="输入单字查韵，如：风">
+                   <button type="submit" class="secondary">查韵</button>
+                 </form>
+                 <label class="lyric-rhyme-dept-label">按韵部浏览
+                   <select id="lyric-rhyme-dept"><option value="">选择中华新韵韵部…</option></select>
+                 </label>
+                 <p id="lyric-rhyme-status" class="lyric-studio-status" role="status"></p>
+                 <div id="lyric-rhyme-results" class="lyric-rhyme-results"></div>
+               </div>
+             </aside>
+           </div>
          </div>
        </section>
         <section class="tab-panel" id="tab-settings" aria-labelledby="settings-title" hidden>
@@ -148,6 +360,22 @@
               <div class="settings-actions"><button id="save-remote-model" type="submit" class="primary" disabled>保存配置</button><span id="settings-status" role="status"></span></div>
             </form>
           </div>
+          <div class="detail-card settings-card">
+            <div class="eyebrow">本地推理引擎（可选）</div><h2>本地 MIDI-GPT 引擎</h2>
+            <p class="settings-intro">连接本机 <code>services/midi_worker</code> 推理侧车（仅限回环地址），用于多轨演奏生成与选区局部重绘。权重遵循 Metacreation 非商用研究许可。</p>
+            <form id="local-midi-form" class="settings-form">
+              <label class="checkbox-field"><input id="local-midi-enabled" type="checkbox" checked> <span>启用本地 MIDI-GPT 引擎（默认优先）</span></label>
+              <label>侧车服务地址 <input id="local-midi-base-url" type="url" required placeholder="http://127.0.0.1:8010"></label>
+              <label>推理超时（秒） <input id="local-midi-timeout" type="number" min="1" max="600" step="any" value="90" required></label>
+              <label class="checkbox-field"><input id="local-midi-use-generate" type="checkbox" checked> <span>由远程大模型优先指挥本地 MIDI-GPT 进行生成与编曲</span></label>
+              <label class="checkbox-field"><input id="local-midi-fallback" type="checkbox" checked> <span>本地模型不可用时自动回退至规则编曲（备选方案）</span></label>
+              <div class="settings-actions"><button id="save-local-midi" type="submit" class="primary" disabled>保存本地引擎配置</button><span id="local-midi-settings-status" role="status"></span></div>
+            </form>
+            <div class="local-midi-runtime">
+              <div class="properties-heading"><strong>运行状态与显存</strong><div class="local-midi-runtime-actions"><button id="refresh-local-midi" class="secondary" type="button">检测状态</button><button id="unload-local-midi" class="secondary" type="button">释放显存</button></div></div>
+              <p id="local-midi-health" role="status">尚未检测本地引擎状态。</p>
+            </div>
+          </div>
         </section>
         <section class="tab-panel" id="tab-rhyme" aria-labelledby="rhyme-title" hidden>
           <div class="detail-card">
@@ -166,18 +394,51 @@
             <div id="rhyme-results"></div>
           </div>
         </section>
+        <section class="tab-panel" id="tab-instruments" aria-labelledby="instruments-title" hidden>
+          <div class="detail-card instrument-library-card">
+            <div class="section-heading">
+              <div>
+                <div class="eyebrow">音色管理</div>
+                <h1 id="instruments-title">乐器库</h1>
+              </div>
+              <button id="instrument-library-reset" class="secondary" type="button">恢复默认配置</button>
+            </div>
+            <p class="settings-intro">集中浏览、试听全部可用乐器，可收藏常用音色或在轨道选择器中隐藏不常用的乐器（隐藏不影响已有工程和 AI 编曲）。</p>
+            <div class="instrument-library-controls">
+              <input id="instrument-library-search" type="search" placeholder="搜索中文名、英文名、别名或 GM 编号…" aria-label="搜索乐器库">
+              <div class="instrument-view-filter" role="group" aria-label="显示筛选">
+                <button type="button" class="instrument-pill active" data-library-view="all">全部</button>
+                <button type="button" class="instrument-pill" data-library-view="favorites">★ 已收藏</button>
+                <button type="button" class="instrument-pill" data-library-view="hidden">已隐藏</button>
+              </div>
+              <span id="instrument-library-summary" class="field-hint"></span>
+              <span id="instrument-library-status" role="status"></span>
+            </div>
+            <div id="instrument-library-categories" class="instrument-category-tabs" role="tablist" aria-label="乐器分类"></div>
+            <div id="instrument-library-list" class="instrument-library-grid"><p class="empty">正在读取乐器目录…</p></div>
+          </div>
+        </section>
         <section class="tab-panel" id="tab-voices" role="tabpanel" hidden>
           <div class="detail-card voice-library-card">
             <div class="eyebrow">声音资源</div><h1>音源管理</h1>
-            <p class="settings-intro">导入 UTAU 音源后，人声会作为轨道卡片中的一种乐器使用。音源保存在本机项目的 <code>voice/</code> 文件夹。</p>
+            <p class="settings-intro">支持导入 <strong>OpenUtau DiffSinger AI</strong>（<code>dsconfig.yaml</code> + ONNX）声库，保存在本机 <code>voice/</code> 文件夹；未选声库时使用内置轻量实时合成。</p>
+            <div id="voice-worker-bar" class="voice-worker-bar">
+              <span id="voice-worker-status" class="voice-worker-status">AI 人声引擎：正在检测…</span>
+              <button id="voice-worker-unload" class="secondary" type="button">释放显存</button>
+            </div>
             <div class="voice-library-actions">
-              <button id="import-voice-folder" class="secondary" type="button">导入音源文件夹</button>
-              <button id="import-voice-zip" class="secondary" type="button">导入音源 ZIP</button>
+              <button id="import-voice-folder" class="secondary" type="button">导入 DiffSinger 文件夹</button>
+              <button id="import-voice-zip" class="secondary" type="button">导入 DiffSinger ZIP</button>
               <input id="voice-folder" type="file" webkitdirectory multiple hidden>
               <input id="voice-zip" type="file" accept=".zip,application/zip" hidden>
               <span id="voice-library-status" role="status"></span>
             </div>
-            <div id="voice-library-list" class="voice-library-list"><p class="empty">正在读取音源…</p></div>
+            <div class="voice-library-sections">
+              <div class="voice-library-section">
+                <h2 class="voice-section-title">✦ DiffSinger AI 声库</h2>
+                <div id="voice-library-ai-list" class="voice-library-list"><p class="empty">正在读取 AI 声库…</p></div>
+              </div>
+            </div>
           </div>
         </section>
         <section class="tab-panel" id="tab-details" role="tabpanel" hidden>
@@ -191,4 +452,37 @@
        <section class="tab-panel" id="tab-history" role="tabpanel" hidden><div class="detail-card"><div class="eyebrow">版本历史</div><h1>版本历史</h1><div id="versions"></div></div></section>
     </main>
   </div>
+  <dialog id="new-project-dialog" class="modal-dialog" aria-labelledby="new-project-dialog-title">
+    <form id="new-project-form" class="settings-form">
+      <div class="eyebrow">新建项目</div>
+      <h2 id="new-project-dialog-title">创建音乐项目</h2>
+      <label>项目名称 <input id="new-project-title" type="text" maxlength="100" required value="我的 MIDI 项目"></label>
+      <label>初始创作提示词（可选）<textarea id="new-project-prompt" maxlength="1000" placeholder="例如：做一段 90 BPM、C 小调、4/4 拍、八小节的 Lo-fi，包含钢琴、贝斯、旋律和鼓。留空则创建空白项目。"></textarea></label>
+      <small id="new-project-hint" class="field-hint"></small>
+      <div class="modal-actions">
+        <button id="cancel-new-project" class="secondary" type="button">取消</button>
+        <button id="submit-new-project" class="primary" type="submit">创建空白项目</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="instrument-picker-dialog" class="modal-dialog instrument-picker-dialog" aria-labelledby="instrument-picker-title">
+    <div class="instrument-picker-header">
+      <div>
+        <div class="eyebrow">音色选择</div>
+        <h2 id="instrument-picker-title">选择乐器</h2>
+        <p id="instrument-picker-subtitle" class="field-hint"></p>
+      </div>
+      <button id="close-instrument-picker" class="icon-button" type="button" aria-label="关闭乐器选择器">✕</button>
+    </div>
+    <div class="instrument-picker-toolbar">
+      <input id="instrument-picker-search" type="search" placeholder="搜索中文名、英文名、别名或 GM 编号（例如：古筝、sax、56）…" aria-label="搜索乐器">
+      <label class="checkbox-field instrument-picker-toggle"><input id="instrument-picker-show-hidden" type="checkbox"> <span>显示已隐藏</span></label>
+    </div>
+    <div id="instrument-picker-categories" class="instrument-category-tabs" role="tablist" aria-label="乐器分类筛选"></div>
+    <div id="instrument-picker-grid" class="instrument-grid" role="listbox" aria-label="可选乐器列表"></div>
+    <div class="instrument-picker-footer">
+      <span id="instrument-picker-hint" class="field-hint">点击乐器卡片立即应用，点击 ▶ 可先试听音色。</span>
+      <button id="cancel-instrument-picker" class="secondary" type="button">取消</button>
+    </div>
+  </dialog>
 </body></html>

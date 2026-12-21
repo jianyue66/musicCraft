@@ -10,7 +10,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from typing import Any
 
 
@@ -77,7 +77,7 @@ class ProjectStore:
                     finally:
                         os.close(fd)
         self.connection = sqlite3.connect(self.path, check_same_thread=False)
-        self.write_lock = Lock()
+        self.write_lock = RLock()
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.executescript("""
@@ -127,8 +127,9 @@ class ProjectStore:
         self.connection.close()
 
     def setting(self, name: str) -> str | None:
-        row = self.connection.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
-        return str(row["value"]) if row else None
+        with self.write_lock:
+            row = self.connection.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
+            return str(row["value"]) if row else None
 
     def save_setting(self, name: str, value: str) -> None:
         with self.write_lock, self.connection:
@@ -167,12 +168,14 @@ class ProjectStore:
             return self.connection.execute("DELETE FROM projects WHERE id = ?", (project_id,)).rowcount == 1
 
     def list(self) -> list[Project]:
-        rows = self.connection.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
-        return [Project(**dict(row)) for row in rows]
+        with self.write_lock:
+            rows = self.connection.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            return [Project(**dict(row)) for row in rows]
 
     def get(self, project_id: str) -> Project | None:
-        row = self.connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        return Project(**dict(row)) if row else None
+        with self.write_lock:
+            row = self.connection.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return Project(**dict(row)) if row else None
 
     def _require_project(self, project_id: str) -> None:
         if self.get(project_id) is None:
@@ -194,26 +197,29 @@ class ProjectStore:
         }
 
     def version(self, project_id: str, version: int) -> dict[str, Any] | None:
-        row = self.connection.execute(
-            "SELECT version_no, plan_json, score_json FROM versions WHERE project_id = ? AND version_no = ?",
-            (project_id, version),
-        ).fetchone()
-        if row is None:
-            return None
-        return {"version_no": row["version_no"], "plan": json.loads(row["plan_json"]),
-                "score": json.loads(row["score_json"])}
+        with self.write_lock:
+            row = self.connection.execute(
+                "SELECT version_no, plan_json, score_json FROM versions WHERE project_id = ? AND version_no = ?",
+                (project_id, version),
+            ).fetchone()
+            if row is None:
+                return None
+            return {"version_no": row["version_no"], "plan": json.loads(row["plan_json"]),
+                    "score": json.loads(row["score_json"])}
 
     def sessions(self, project_id: str) -> list[Session]:
-        rows = self.connection.execute(
-            "SELECT id, title, created_at FROM sessions WHERE project_id = ? ORDER BY created_at, id", (project_id,),
-        ).fetchall()
-        return [Session(**dict(row)) for row in rows]
+        with self.write_lock:
+            rows = self.connection.execute(
+                "SELECT id, title, created_at FROM sessions WHERE project_id = ? ORDER BY created_at, id", (project_id,),
+            ).fetchall()
+            return [Session(**dict(row)) for row in rows]
 
     def session(self, project_id: str, session_id: str) -> Session | None:
-        row = self.connection.execute(
-            "SELECT id, title, created_at FROM sessions WHERE project_id = ? AND id = ?", (project_id, session_id),
-        ).fetchone()
-        return Session(**dict(row)) if row else None
+        with self.write_lock:
+            row = self.connection.execute(
+                "SELECT id, title, created_at FROM sessions WHERE project_id = ? AND id = ?", (project_id, session_id),
+            ).fetchone()
+            return Session(**dict(row)) if row else None
 
     def create_session(self, project_id: str, title: str) -> Session:
         with self.write_lock, self.connection:
@@ -234,10 +240,11 @@ class ProjectStore:
             return self.session(project_id, session_id)
 
     def turns(self, project_id: str, session_id: str) -> list[dict[str, str]]:
-        rows = self.connection.execute("""
-            SELECT role, content, created_at FROM turns WHERE project_id = ? AND session_id = ? ORDER BY id
-        """, (project_id, session_id)).fetchall()
-        return [dict(row) for row in rows]
+        with self.write_lock:
+            rows = self.connection.execute("""
+                SELECT role, content, created_at FROM turns WHERE project_id = ? AND session_id = ? ORDER BY id
+            """, (project_id, session_id)).fetchall()
+            return [dict(row) for row in rows]
 
     def context(self, project_id: str, session_id: str, max_messages: int) -> tuple[dict[str, Any] | None, list[dict[str, str]], ConversationRevision]:
         with self.write_lock:
@@ -255,12 +262,15 @@ class ProjectStore:
         revision = ConversationRevision(latest["version_no"] if latest else 0, turns[0]["id"] if turns else 0)
         return current, history, revision
 
-    def _check_revision(self, project_id: str, session_id: str, expected: ConversationRevision) -> None:
+    def _check_revision(self, project_id: str, session_id: str, expected: ConversationRevision, *,
+                        check_version: bool = True) -> None:
         row = self.connection.execute("""
             SELECT (SELECT COALESCE(MAX(version_no), 0) FROM versions WHERE project_id = ?) AS version,
                    (SELECT COALESCE(MAX(id), 0) FROM turns WHERE project_id = ? AND session_id = ?) AS turn_id
         """, (project_id, project_id, session_id)).fetchone()
-        if ConversationRevision(**dict(row)) != expected:
+        actual = ConversationRevision(**dict(row))
+        changed = actual != expected if check_version else actual.turn_id != expected.turn_id
+        if changed:
             raise ConversationChanged("等待回复期间，乐谱或会话已更新。请重试以使用最新内容。")
 
     def _append_exchange(self, project_id: str, session_id: str, request: str, reply: str, now: str) -> None:
@@ -269,18 +279,30 @@ class ProjectStore:
         """, ((project_id, session_id, "user", request, now), (project_id, session_id, "assistant", reply, now)))
 
     def save_question(self, project_id: str, request: str, question: str, *,
-                      session_id: str, expected: ConversationRevision) -> None:
+                      session_id: str, expected: ConversationRevision,
+                      check_version: bool = True) -> None:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             self._require_project(project_id)
-            self._check_revision(project_id, session_id, expected)
+            self._check_revision(project_id, session_id, expected, check_version=check_version)
             self._append_exchange(project_id, session_id, request, question, now)
+            self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
+
+    def save_draft_turn(self, project_id: str, request: str, reply_payload: dict[str, Any], *,
+                        session_id: str, expected: ConversationRevision) -> None:
+        now = _now()
+        reply = json.dumps(reply_payload, ensure_ascii=False, separators=(",", ":"))
+        with self.write_lock, self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._require_project(project_id)
+            self._check_revision(project_id, session_id, expected, check_version=False)
+            self._append_exchange(project_id, session_id, request, reply, now)
             self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
 
     def save_version(self, project_id: str, request: str, plan: dict, score: dict, midi: bytes, *,
                      session_id: str | None = None, expected: ConversationRevision | None = None,
-                     expected_version: int | None = None) -> int:
+                     expected_version: int | None = None, reply_meta: dict[str, Any] | None = None) -> int:
         now = _now()
         with self.write_lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -292,7 +314,8 @@ class ProjectStore:
             if expected_version is not None and expected_version != version - 1:
                 raise ScoreVersionChanged(version - 1)
             if session_id is not None:
-                reply = json.dumps({"version": version, "plan": plan}, ensure_ascii=False, separators=(",", ":"))
+                reply_payload = {"version": version, "plan": plan, **(reply_meta or {})}
+                reply = json.dumps(reply_payload, ensure_ascii=False, separators=(",", ":"))
                 self._append_exchange(project_id, session_id, request, reply, now)
             self._insert_version(project_id, version, request, plan, score, midi, now)
             self.connection.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
@@ -307,5 +330,6 @@ class ProjectStore:
               json.dumps(score, ensure_ascii=False), midi, now))
 
     def midi(self, project_id: str, version: int) -> bytes | None:
-        row = self.connection.execute("SELECT midi FROM versions WHERE project_id = ? AND version_no = ?", (project_id, version)).fetchone()
-        return bytes(row["midi"]) if row else None
+        with self.write_lock:
+            row = self.connection.execute("SELECT midi FROM versions WHERE project_id = ? AND version_no = ?", (project_id, version)).fetchone()
+            return bytes(row["midi"]) if row else None

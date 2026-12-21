@@ -1,7 +1,9 @@
 import json
 import os
+import sqlite3
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +11,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from musiccraft.local_midi import LocalMidiClient
 from musiccraft.midi import arrange, encode_midi
 from musiccraft.planner import MusicPlan
 from musiccraft.projects import ConversationChanged, ProjectStore
@@ -42,7 +45,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIsNone(self.store.version(project, 3))
 
     def project_url(self, planner):
-        server = WorkbenchServer(("127.0.0.1", 0), planner, self.store)
+        server = WorkbenchServer(("127.0.0.1", 0), planner, self.store, local_midi=LocalMidiClient(enabled=False))
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -173,3 +176,136 @@ class WorkbenchTests(unittest.TestCase):
                 self.assertEqual(path.with_name(path.name + "-wal").stat().st_mode & 0o777, 0o600)
             finally:
                 store.close()
+
+    def test_project_store_concurrent_reads_and_writes(self):
+        with TemporaryDirectory() as folder:
+            store = ProjectStore(str(Path(folder) / "concurrent.sqlite3"))
+            self.addCleanup(store.close)
+            proj = store.create("Concurrent")
+            score_dict = json.loads(json.dumps(asdict(self.score)))
+            plan_dict = json.loads(json.dumps({**asdict(PLAN), "meter": list(PLAN.meter), "tracks": list(PLAN.tracks)}))
+            store.save_version(proj.id, "v1", plan_dict, score_dict, self.midi)
+
+            def writer(worker_id: int) -> None:
+                for step in range(15):
+                    store.save_setting("k", f"{worker_id}:{step}")
+                    store.update(proj.id, f"Concurrent-{worker_id}-{step}")
+
+            def reader() -> None:
+                for _ in range(30):
+                    store.setting("k")
+                    store.list()
+                    store.get(proj.id)
+                    store.detail(proj.id)
+                    store.version(proj.id, 1)
+                    store.sessions(proj.id)
+                    store.session(proj.id, proj.id)
+                    store.turns(proj.id, proj.id)
+                    store.midi(proj.id, 1)
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(writer, i) for i in range(2)] + [pool.submit(reader) for _ in range(4)]
+                for future in futures:
+                    future.result()
+
+    def test_rhyme_book_batch_check_and_prompt_context(self):
+        with TemporaryDirectory() as folder:
+            db_path = Path(folder) / "xinyun.sqlite3"
+            with sqlite3.connect(db_path) as db:
+                db.executescript("""
+                    CREATE TABLE source (url TEXT, title TEXT, sha256 TEXT, retrieved_at TEXT, raw_path TEXT);
+                    CREATE TABLE departments (id TEXT PRIMARY KEY, name TEXT, finals TEXT);
+                    CREATE TABLE entries (char TEXT, rhyme_id TEXT, tone INTEGER, sections TEXT, notes TEXT, PRIMARY KEY (char, rhyme_id, tone));
+                    INSERT INTO source VALUES ('https://example.invalid', 'test', 'abc', '2026-01-01', 'raw/x.html');
+                    INSERT INTO departments VALUES ('01', '一麻', '["a","ia","ua"]');
+                    INSERT INTO entries VALUES ('花', '01', 1, '["阴平"]', '[]');
+                    INSERT INTO entries VALUES ('家', '01', 1, '["阴平"]', '[]');
+                """)
+            book = RhymeBook(db_path)
+            self.assertEqual(book.source()["title"], "test")
+            checked = book.check("春风吹落花\n明月照人家")
+            self.assertEqual(checked["common_rhyme_ids"], ["01"])
+            ctx = book.prompt_context("写一首押一麻韵、韵脚为「花」「家」的歌词")
+            self.assertIn("花", ctx["character_candidates"])
+            self.assertEqual(ctx["explicit_rhyme_examples"]["一麻"], "家花")
+
+    def test_ai_draft_edit_works_on_unsaved_changes_without_committing_version(self):
+        url = self.project_url(RemotePlanner("https://example.invalid", "test"))
+        project = self.project.id
+        plan_v1 = json.loads(json.dumps({**asdict(PLAN), "meter": list(PLAN.meter), "tracks": list(PLAN.tracks)}))
+        score_v1 = json.loads(json.dumps(asdict(self.score)))
+        self.store.save_version(project, "first", plan_v1, score_v1, self.midi)
+        # Simulate another newer version saved in DB while user edits an older/unsaved draft.
+        self.store.save_version(project, "second", plan_v1, score_v1, self.midi)
+
+        unsaved_score = json.loads(json.dumps(score_v1))
+        unsaved_score["tracks"][0]["notes"].append({
+            "id": "piano-unsaved", "pitch": 72, "tick": 0, "duration": 480, "velocity": 90,
+        })
+        unsaved_plan = {**plan_v1, "tempo": 112}
+
+        payload = {
+            "text": "Keep my unsaved note and set tempo to 125",
+            "session_id": project,
+            "commit": False,
+            "draft": {"plan": unsaved_plan, "score": unsaved_score},
+            "timeline_range": {"start_tick": 0, "end_tick": 1920},
+            "active_track": "piano",
+        }
+        edit = {
+            "type": "edit",
+            "summary": "调整速度为 125",
+            "operations": [{"type": "update_plan", "changes": {"tempo": 125}}],
+        }
+        with patch.object(RemotePlanner, "plan", return_value=edit) as plan_mock:
+            with urlopen(Request(url + "/messages", data=json.dumps(payload).encode()), timeout=2) as response:
+                self.assertEqual(response.status, 200)
+                body = json.load(response)
+            passed_current = plan_mock.call_args.args[1]
+            self.assertEqual(passed_current["plan"]["tempo"], 112)
+            self.assertEqual(passed_current["timeline_range"], {"start_tick": 0, "end_tick": 1920})
+            self.assertTrue(any(n["id"] == "piano-unsaved" for n in passed_current["score"]["tracks"][0]["notes"]))
+
+        self.assertFalse(body["committed"])
+        self.assertEqual(body["type"], "edit")
+        self.assertEqual(body["plan"]["tempo"], 125)
+        self.assertTrue(any(n["id"] == "piano-unsaved" for n in body["score"]["tracks"][0]["notes"]))
+        # Must NOT create a DB version row when commit=False.
+        self.assertIsNone(self.store.version(project, 3))
+        turns = self.store.turns(project, project)
+        self.assertEqual(len(turns), 2)
+        self.assertTrue(json.loads(turns[1]["content"])["applied"])
+
+        # Reply/question on unsaved draft also succeeds without version conflict.
+        with patch.object(RemotePlanner, "plan", return_value={"type": "reply", "reply": "当前草稿速度为 112 BPM。"}):
+            with urlopen(Request(url + "/messages", data=json.dumps(payload).encode()), timeout=2) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response)["type"], "reply")
+
+        # Invalid draft is rejected with 422.
+        bad_payload = {
+            "text": "Edit",
+            "session_id": project,
+            "commit": False,
+            "draft": {"plan": {**unsaved_plan, "tempo": 999}, "score": unsaved_score},
+        }
+        with self.assertRaises(HTTPError) as err:
+            urlopen(Request(url + "/messages", data=json.dumps(bad_payload).encode()), timeout=2)
+        self.assertEqual(err.exception.code, 422)
+
+    def test_ai_draft_generate_from_empty_project_without_committing(self):
+        url = self.project_url(RemotePlanner("https://example.invalid", "test"))
+        project = self.project.id
+        gen = {
+            "type": "generate",
+            "plan": json.loads(json.dumps({**asdict(PLAN), "meter": list(PLAN.meter), "tracks": list(PLAN.tracks)})),
+        }
+        payload = {"text": "Generate a piano bar", "session_id": project, "commit": False, "draft": None}
+        with patch.object(RemotePlanner, "plan", return_value=gen):
+            with urlopen(Request(url + "/messages", data=json.dumps(payload).encode()), timeout=2) as response:
+                self.assertEqual(response.status, 200)
+                body = json.load(response)
+        self.assertFalse(body["committed"])
+        self.assertEqual(body["type"], "generate")
+        self.assertEqual(len(body["score"]["tracks"]), 1)
+        self.assertIsNone(self.store.version(project, 1))

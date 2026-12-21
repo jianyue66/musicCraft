@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -13,13 +14,38 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, quote, urlsplit
 
-from .midi import arrange, encode_midi
-from .projects import ConversationChanged, ProjectNotFound, ProjectStore, ScoreVersionChanged
+from .composer import ScoreComposer, local_midi_status
 from .editing import MAX_OPERATIONS, EditError, apply_edits, validate_plan, validate_score
-from .midi import MusicScore
+from .instruments import (
+    INSTRUMENT_PREFS_SETTING,
+    default_instrument_preferences,
+    normalize_instrument_preferences,
+    serialize_instrument_catalog,
+)
+from .local_midi import (
+    LOCAL_MIDI_SETTING,
+    LocalMidiClient,
+    LocalMidiError,
+    MidiWorkerManager,
+    parse_bool_env,
+    validate_generation_options,
+)
+from .local_voice import (
+    DEFAULT_VOICE_WORKER_URL,
+    VoiceWorkerError,
+    VoiceWorkerManager,
+    build_vocal_phrase_plan,
+    cache_wav_path,
+    render_vocal_phrases,
+)
+from .lyrics import analyze_vocal_lyrics, assist_vocal_lyric, generate_vocal_lyrics
+from .midi import MusicScore, arrange, encode_midi
 from .midi_import import decode_midi
+from .pitch_contour import CONTOUR_STYLES, ai_plan_pitch_envelopes, generate_track_pitch_envelopes
 from .planner import MusicPlan
+from .projects import ConversationChanged, ProjectNotFound, ProjectStore, ScoreVersionChanged
 from .remote_planner import ContextLimitExceeded, RemotePlanner, RemotePlannerError, RemotePlannerTimeout
+from .vocal_compile import segment_vocal_phrases
 from .rhyme import HAN, RhymeBook, data_dir
 from .voice import MAX_VOICE_BYTES, VoiceLibrary, lyric_pinyin
 
@@ -27,7 +53,11 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/audio.js": ("audio.js", "text/javascript; charset=utf-8"),
+    "/pianoroll.js": ("pianoroll.js", "text/javascript; charset=utf-8"),
+    "/instruments.js": ("instruments.js", "text/javascript; charset=utf-8"),
     "/voice.js": ("voice.js", "text/javascript; charset=utf-8"),
+    "/lyrics.js": ("lyrics.js", "text/javascript; charset=utf-8"),
     "/rhyme.js": ("rhyme.js", "text/javascript; charset=utf-8"),
 }
 MAX_REQUEST_BYTES = 1_048_576
@@ -38,14 +68,31 @@ REMOTE_MODEL_SETTING = "remote_model"
 
 
 class WorkbenchServer(ThreadingHTTPServer):
-    def __init__(self, address: tuple[str, int], planner: RemotePlanner, store: ProjectStore) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        planner: RemotePlanner,
+        store: ProjectStore,
+        local_midi: LocalMidiClient | None = None,
+        voice_worker: VoiceWorkerManager | None = None,
+    ) -> None:
         self.planner = planner
+        self.local_midi = local_midi if local_midi is not None else _load_local_midi(store)
+        self.voice_worker = voice_worker if voice_worker is not None else VoiceWorkerManager(enabled=False)
         self.max_tokens_locked = os.getenv("DEEPSEEK_MAX_TOKENS") is not None
         self.store = store
         self.settings_lock = Lock()
         self.voices = VoiceLibrary(Path(os.getenv("MUSICCRAFT_VOICE_DIR", "voice")).resolve())
+        self.voice_cache_dir = Path(os.getenv("MUSICCRAFT_VOICE_CACHE_DIR", "voice_cache")).resolve()
         self.rhymes = RhymeBook(data_dir() / "xinyun.sqlite3")
         super().__init__(address, Handler)
+
+    def update_local_midi(self, payload: dict) -> LocalMidiClient:
+        with self.settings_lock:
+            client = LocalMidiClient.from_config(payload)
+            self.store.save_setting(LOCAL_MIDI_SETTING, json.dumps(client.config(), ensure_ascii=False))
+            self.local_midi = client
+            return client
 
     def update_planner(self, payload: dict) -> RemotePlanner:
         with self.settings_lock:
@@ -65,6 +112,22 @@ class WorkbenchServer(ThreadingHTTPServer):
             self.store.save_setting(REMOTE_MODEL_SETTING, json.dumps(planner.config(), ensure_ascii=False))
             self.planner = planner
             return planner
+
+    def instrument_preferences(self) -> dict[str, list[str]]:
+        saved = self.store.setting(INSTRUMENT_PREFS_SETTING)
+        if not saved:
+            return default_instrument_preferences()
+        try:
+            return normalize_instrument_preferences(json.loads(saved))
+        except (ValueError, TypeError, RecursionError):
+            return default_instrument_preferences()
+
+    def update_instrument_preferences(self, payload: object) -> dict[str, list[str]]:
+        with self.settings_lock:
+            current = self.instrument_preferences()
+            prefs = normalize_instrument_preferences(payload, current=current)
+            self.store.save_setting(INSTRUMENT_PREFS_SETTING, json.dumps(prefs, ensure_ascii=False))
+            return prefs
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -114,24 +177,47 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voices":
             self.send_json(200, {"voices": self.server.voices.list()}, no_store=True)
             return
-        voice_route = re.fullmatch(r"/api/voices/([0-9a-f]{32})(/sample)?", path)
+        if path == "/api/voice-worker/status":
+            self.send_json(200, self.server.voice_worker.status_snapshot(), no_store=True)
+            return
+        cache_match = re.fullmatch(r"/api/vocal-cache/([0-9a-f]{16})\.wav", path)
+        if cache_match:
+            try:
+                wav_path = cache_wav_path(self.server.voice_cache_dir, cache_match.group(1))
+                if wav_path.is_file():
+                    self.send_bytes(200, "audio/wav", wav_path.read_bytes())
+                    return
+            except ValueError:
+                pass
+            self.send_json(404, {"error": "找不到该人声乐句缓存。"})
+            return
+        voice_route = re.fullmatch(r"/api/voices/([0-9a-f]{32})", path)
         if voice_route:
-            bank, sample_route = voice_route.groups()
-            if not sample_route:
-                manifest = self.server.voices.manifest(bank)
-                if manifest:
-                    self.send_json(200, manifest)
-                    return
-            else:
-                alias = parse_qs(url.query).get("alias", [""])[0]
-                sample = self.server.voices.sample(bank, alias)
-                if sample:
-                    self.send_bytes(200, "audio/wav", sample.read_bytes())
-                    return
-            self.send_json(404, {"error": "找不到此人声音源或音素。"})
+            bank = voice_route.group(1)
+            manifest = self.server.voices.manifest(bank)
+            if manifest:
+                self.send_json(200, manifest)
+                return
+            self.send_json(404, {"error": "找不到此人声音源。"})
             return
         if path == "/api/settings/remote-model":
             self.send_remote_model(self.server.planner)
+            return
+        if path == "/api/instruments":
+            prefs = self.server.instrument_preferences()
+            self.send_json(200, serialize_instrument_catalog(prefs), no_store=True)
+            return
+        if path == "/api/settings/local-midi":
+            self.send_json(200, self.server.local_midi.config(), no_store=True)
+            return
+        if path == "/api/local-midi/health":
+            client = self.server.local_midi
+            try:
+                data = client.health()
+            except LocalMidiError as error:
+                self.send_json(200, {"enabled": client.enabled, "reachable": False, "error": str(error)}, no_store=True)
+                return
+            self.send_json(200, {**data, "enabled": client.enabled, "reachable": True}, no_store=True)
             return
         if path == "/api/projects":
             self.send_json(200, {"projects": [asdict(project) for project in self.server.store.list()]})
@@ -211,6 +297,284 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voices":
             self.import_voice(url.query)
             return
+        if path == "/api/voice-worker/unload":
+            self.send_json(200, self.server.voice_worker.unload(), no_store=True)
+            return
+        if path == "/api/vocal/plan":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            if not isinstance(notes, list):
+                self.send_json(400, {"error": "缺少有效的人声音符列表。"})
+                return
+            phrases = build_vocal_phrase_plan(
+                notes,
+                tempo=float(payload.get("tempo") or 120.0),
+                ppq=int(payload.get("ppq") or 480),
+                voice_bank=payload.get("voice_bank"),
+                root_pitch=int(payload.get("root_pitch") or 60),
+                cache_dir=self.server.voice_cache_dir,
+            )
+            self.send_json(200, {"phrases": phrases}, no_store=True)
+            return
+        if path == "/api/vocal/render":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            bank_id = payload.get("voice_bank") if isinstance(payload, dict) else None
+            if not isinstance(notes, list) or not isinstance(bank_id, str):
+                self.send_json(400, {"error": "请提供有效的人声音符列表与音源 ID。"})
+                return
+            manifest = self.server.voices.manifest(bank_id)
+            if not manifest:
+                self.send_json(404, {"error": "找不到所选人声音源。"})
+                return
+            if manifest.get("engine") != "diffsinger":
+                self.send_json(422, {"error": "仅支持 DiffSinger AI 声库渲染。"})
+                return
+            phrase_ids = payload.get("phrase_ids")
+            if phrase_ids is not None and (not isinstance(phrase_ids, list) or any(not isinstance(x, str) for x in phrase_ids)):
+                self.send_json(400, {"error": "phrase_ids 参数无效。"})
+                return
+            try:
+                phrases = render_vocal_phrases(
+                    notes,
+                    tempo=float(payload.get("tempo") or 120.0),
+                    ppq=int(payload.get("ppq") or 480),
+                    bank_manifest=manifest,
+                    bank_dir=self.server.voices.root / bank_id / "files",
+                    root_pitch=int(payload.get("root_pitch") or 60),
+                    cache_dir=self.server.voice_cache_dir,
+                    worker_url=self.server.voice_worker.base_url,
+                    phrase_ids=phrase_ids,
+                )
+            except VoiceWorkerError as error:
+                self.send_json(503, {"error": str(error)})
+                return
+            self.send_json(200, {"phrases": phrases, "worker": self.server.voice_worker.status_snapshot()}, no_store=True)
+            return
+        if path == "/api/vocal/lyrics/analyze":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            if not isinstance(notes, list):
+                self.send_json(400, {"error": "缺少有效的人声音符列表。"})
+                return
+            locked = payload.get("locked_phrases")
+            try:
+                rhyme_book = self.server.rhymes
+                analysis = analyze_vocal_lyrics(
+                    notes,
+                    tempo=float(payload.get("tempo") or 120.0),
+                    ppq=int(payload.get("ppq") or 480),
+                    locked_phrases=locked if isinstance(locked, list) else None,
+                    rhyme_book=rhyme_book,
+                )
+            except sqlite3.Error:
+                analysis = analyze_vocal_lyrics(
+                    notes,
+                    tempo=float(payload.get("tempo") or 120.0),
+                    ppq=int(payload.get("ppq") or 480),
+                    locked_phrases=locked if isinstance(locked, list) else None,
+                    rhyme_book=None,
+                )
+            self.send_json(200, analysis, no_store=True)
+            return
+        if path == "/api/vocal/lyrics/generate":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            if not isinstance(notes, list):
+                self.send_json(400, {"error": "缺少有效的人声音符列表。"})
+                return
+            locked = payload.get("locked_phrases")
+            locked_set = {str(x) for x in locked} if isinstance(locked, list) else set()
+            analysis = analyze_vocal_lyrics(
+                notes,
+                tempo=float(payload.get("tempo") or 120.0),
+                ppq=int(payload.get("ppq") or 480),
+                locked_phrases=list(locked_set),
+                rhyme_book=None,
+            )
+            target_ids = payload.get("target_phrase_ids")
+            if isinstance(target_ids, list) and target_ids:
+                allowed = {str(x) for x in target_ids}
+                for p in analysis["phrases"]:
+                    if p["id"] not in allowed:
+                        locked_set.add(p["id"])
+            try:
+                generated = generate_vocal_lyrics(
+                    self.server.planner,
+                    analysis["phrases"],
+                    theme=str(payload.get("theme") or ""),
+                    style=str(payload.get("style") or "pop"),
+                    rhyme_department=str(payload.get("rhyme_department") or ""),
+                    auto_sustain=bool(payload.get("auto_sustain", True)),
+                    locked_ids=locked_set,
+                )
+            except RemotePlannerTimeout:
+                self.send_json(504, {"error": "AI 填词请求超时，请重试。"})
+                return
+            except RemotePlannerError as error:
+                self.send_json(502, {"error": str(error)})
+                return
+            self.send_json(200, {"generated": generated, "phrases": analysis["phrases"]}, no_store=True)
+            return
+        if path == "/api/vocal/lyrics/assist":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            action = payload.get("action") if isinstance(payload, dict) else None
+            phrase_id = payload.get("phrase_id") if isinstance(payload, dict) else None
+            if not isinstance(notes, list) or not isinstance(action, str) or not isinstance(phrase_id, str):
+                self.send_json(400, {"error": "缺少必要的歌词辅助参数。"})
+                return
+            try:
+                analysis = analyze_vocal_lyrics(
+                    notes,
+                    tempo=float(payload.get("tempo") or 120.0),
+                    ppq=int(payload.get("ppq") or 480),
+                    rhyme_book=self.server.rhymes,
+                )
+            except sqlite3.Error:
+                analysis = analyze_vocal_lyrics(
+                    notes,
+                    tempo=float(payload.get("tempo") or 120.0),
+                    ppq=int(payload.get("ppq") or 480),
+                    rhyme_book=None,
+                )
+            target = next((p for p in analysis["phrases"] if p["id"] == phrase_id), None)
+            if target is None:
+                self.send_json(404, {"error": "找不到目标乐句。"})
+                return
+            try:
+                res = assist_vocal_lyric(
+                    self.server.planner,
+                    action,
+                    target,
+                    context_phrases=analysis["phrases"],
+                    rhyme_book=self.server.rhymes,
+                    hint=str(payload.get("hint") or ""),
+                )
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+                return
+            except RemotePlannerTimeout:
+                self.send_json(504, {"error": "AI 辅助请求超时。"})
+                return
+            except RemotePlannerError as error:
+                self.send_json(502, {"error": str(error)})
+                return
+            self.send_json(200, res, no_store=True)
+            return
+        if path == "/api/vocal/envelope/auto":
+            payload = self.read_json()
+            if payload is None:
+                return
+            notes = payload.get("notes") if isinstance(payload, dict) else None
+            if not isinstance(notes, list) or not notes:
+                self.send_json(400, {"error": "缺少有效的人声音符列表。"})
+                return
+            for item in notes:
+                if (
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("id"), str)
+                    or not item["id"]
+                    or type(item.get("tick")) is not int
+                    or type(item.get("duration")) is not int
+                    or type(item.get("pitch")) is not int
+                ):
+                    self.send_json(400, {"error": "音符数据格式无效。"})
+                    return
+            style = payload.get("style", "natural")
+            if not isinstance(style, str) or style not in CONTOUR_STYLES:
+                self.send_json(400, {"error": "包络风格无效。"})
+                return
+            intensity = payload.get("intensity", 1.0)
+            if (
+                type(intensity) not in (int, float)
+                or not math.isfinite(intensity)
+                or intensity < 0.1
+                or intensity > 2.0
+            ):
+                self.send_json(400, {"error": "包络强度必须在 0.1–2.0 之间。"})
+                return
+            tempo = float(payload.get("tempo") or 120.0)
+            ppq = int(payload.get("ppq") or 480)
+            scope = payload.get("scope", "track")
+            active_note_id = payload.get("active_note_id")
+            explicit_ids = payload.get("note_ids")
+            target_ids: set[str] | None = None
+            if isinstance(explicit_ids, list) and explicit_ids:
+                target_ids = {str(x) for x in explicit_ids}
+            elif scope == "note":
+                if not isinstance(active_note_id, str) or not active_note_id:
+                    self.send_json(400, {"error": "缺少当前选中的音符 ID。"})
+                    return
+                target_ids = {active_note_id}
+            elif scope == "phrase":
+                if not isinstance(active_note_id, str) or not active_note_id:
+                    self.send_json(400, {"error": "缺少当前选中的音符 ID。"})
+                    return
+                phrases = segment_vocal_phrases(notes, tempo, ppq)
+                phrase = next((p for p in phrases if any(n.get("id") == active_note_id for n in p["notes"])), None)
+                if phrase is None:
+                    self.send_json(404, {"error": "找不到所属人声乐句。"})
+                    return
+                target_ids = {str(n["id"]) for n in phrase["notes"]}
+            elif scope != "track":
+                self.send_json(400, {"error": "scope 必须是 note、phrase 或 track。"})
+                return
+
+            hint = str(payload.get("hint") or "").strip()[:200]
+            if hint and style != "clean":
+                try:
+                    result = ai_plan_pitch_envelopes(
+                        self.server.planner,
+                        notes,
+                        target_ids=target_ids,
+                        style=style,
+                        intensity=float(intensity),
+                        hint=hint,
+                        tempo=tempo,
+                        ppq=ppq,
+                    )
+                except RemotePlannerTimeout:
+                    self.send_json(504, {"error": "AI 包络生成请求超时。"})
+                    return
+                except RemotePlannerError as error:
+                    self.send_json(502, {"error": str(error)})
+                    return
+                self.send_json(200, {**result, "mode": "ai"}, no_store=True)
+                return
+
+            envelopes = generate_track_pitch_envelopes(
+                notes,
+                target_ids=target_ids,
+                style=style,
+                intensity=float(intensity),
+                tempo=tempo,
+                ppq=ppq,
+            )
+            self.send_json(
+                200,
+                {"envelopes": envelopes, "style": style, "intensity": float(intensity), "mode": "local"},
+                no_store=True,
+            )
+            return
+        if path == "/api/local-midi/unload":
+            try:
+                data = self.server.local_midi.unload()
+            except LocalMidiError as error:
+                self.send_json(_local_midi_status(error), {"error": str(error)})
+                return
+            self.send_json(200, data, no_store=True)
+            return
         if path == "/api/projects/import-midi":
             self.import_midi(url.query)
             return
@@ -272,16 +636,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(422, {"error": f"手动编辑数据未通过校验：{error}"}); return
             self.send_json(201, {"project_id": project_id, "version": version, "type": "manual"})
             return
+        if len(parts) == 5 and parts[1:3] == ["api", "projects"] and parts[4] == "infill":
+            self.infill_project(parts[3])
+            return
         if len(parts) != 5 or parts[1:3] != ["api", "projects"] or parts[4] != "messages":
             self.send_error(404)
             return
 
         project_id = parts[3]
         if self.server.store.get(project_id) is None: self.send_error(404); return
-        payload = self.read_json()
+        payload = self.read_json(MAX_MANUAL_REQUEST_BYTES)
         if payload is None:
             return
-        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "请求数据必须是 JSON 对象。"}); return
+        text = payload.get("text")
         if (not isinstance(text, str) or not text.strip() or len(text) > MAX_PROMPT_LENGTH
                 or re.search(r"[\ud800-\udfff]", text)):
             self.send_json(400, {"error": f"请输入 1–{MAX_PROMPT_LENGTH} 字的修改要求。"}); return
@@ -289,37 +658,88 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(session_id, str) or self.server.store.session(project_id, session_id) is None:
             self.send_json(404, {"error": "会话不存在。"})
             return
+        has_draft = "draft" in payload
+        commit = payload.get("commit", not has_draft)
+        if type(commit) is not bool:
+            self.send_json(400, {"error": "commit 参数必须是布尔值。"})
+            return
+        draft_mode = has_draft or not commit
         planner = self.server.planner
         if not planner.api_key:
             self.send_json(503, {"error": "请先在远程模型设置中配置 Base URL 和 API Key。"})
             return
         # Even the shortest serialized message occupies more than 25 characters.
         current, history, revision = self.server.store.context(project_id, session_id, planner.context_limit // 25)
-        if "version" in payload:
-            version = payload["version"]
-            if type(version) is not int or version < 0:
-                self.send_json(400, {"error": "乐谱版本号无效。"})
+        if has_draft:
+            raw_draft = payload["draft"]
+            if raw_draft is None:
+                base_current = None
+            elif isinstance(raw_draft, dict) and isinstance(raw_draft.get("plan"), dict) and isinstance(raw_draft.get("score"), dict):
+                try:
+                    validate_plan(raw_draft["plan"], editable=True)
+                    validate_score(raw_draft["plan"], raw_draft["score"])
+                except (EditError, ValueError, KeyError, TypeError) as error:
+                    self.send_json(422, {"error": f"乐谱草稿数据未通过校验：{error}"})
+                    return
+                base_current = {"plan": raw_draft["plan"], "score": raw_draft["score"]}
+            else:
+                self.send_json(400, {"error": "乐谱草稿数据无效。"})
                 return
-            if version != revision.version:
-                self.send_json(409, {"error": "请打开最新乐谱版本，再发送给助手。"})
-                return
-        planner_current = current
+        else:
+            if "version" in payload:
+                version = payload["version"]
+                if type(version) is not int or version < 0:
+                    self.send_json(400, {"error": "乐谱版本号无效。"})
+                    return
+                if commit and version != revision.version:
+                    self.send_json(409, {"error": "请打开最新乐谱版本，再发送给助手。"})
+                    return
+            base_current = current
+        planner_current = base_current
         if "timeline_range" in payload:
             selection = payload["timeline_range"]
-            fields = ("start_tick", "end_tick", "version")
-            if not isinstance(selection, dict) or any(type(selection.get(field)) is not int for field in fields):
+            fields = ("start_tick", "end_tick") if draft_mode else ("start_tick", "end_tick", "version")
+            if (not isinstance(selection, dict) or any(type(selection.get(field)) is not int for field in fields)
+                    or ("version" in selection and type(selection["version"]) is not int)):
                 self.send_json(400, {"error": "时间选区数据无效。"})
                 return
-            if not current or selection["version"] != revision.version:
+            if not draft_mode and (not base_current or selection["version"] != revision.version):
                 self.send_json(409, {"error": "请打开最新版本并重新选择时间段，再发送给助手。"})
                 return
             start, end = selection["start_tick"], selection["end_tick"]
-            if not 0 <= start < end <= current["score"]["length_ticks"]:
+            if not base_current or not 0 <= start < end <= base_current["score"]["length_ticks"]:
                 self.send_json(422, {"error": "时间选区超出乐谱范围，或起止位置相同。"})
                 return
-            planner_current = {**current, "timeline_range": {"start_tick": start, "end_tick": end}}
+            planner_current = {**base_current, "timeline_range": {"start_tick": start, "end_tick": end}}
+        active_track = payload.get("active_track")
+        if active_track is not None and not isinstance(active_track, str):
+            self.send_json(400, {"error": "active_track 参数无效。"})
+            return
+        voice_banks_list = self.server.voices.list()
+        assistant_context = _build_assistant_context(
+            base_current,
+            active_track=active_track,
+            voice_banks=voice_banks_list,
+            rhyme_book=self.server.rhymes,
+        )
+        local_client = self.server.local_midi
+        local_midi_info = {
+            "enabled": local_client.enabled and local_client.use_for_generate,
+            "fallback_to_arrange": local_client.fallback_to_arrange,
+            "max_infill_bars": 16,
+            "supports_remix": True,
+        }
         try:
-            response = planner.plan(text, planner_current, history)
+            try:
+                response = planner.plan(
+                    text,
+                    planner_current,
+                    history,
+                    local_midi_info=local_midi_info,
+                    assistant_context=assistant_context or None,
+                )
+            except TypeError:
+                response = planner.plan(text, planner_current, history, local_midi_info=local_midi_info)
         except ContextLimitExceeded as error:
             self.send_json(422, {"error": str(error)})
             return
@@ -329,17 +749,30 @@ class Handler(BaseHTTPRequestHandler):
         except RemotePlannerError as error:
             self.send_json(502, {"error": str(error)})
             return
-        if response["type"] == "question":
+        if response["type"] in ("question", "reply"):
+            reply_text = response["question"] if response["type"] == "question" else response["reply"]
             try:
-                self.server.store.save_question(project_id, text, response["question"], session_id=session_id, expected=revision)
+                self.server.store.save_question(
+                    project_id,
+                    text,
+                    reply_text,
+                    session_id=session_id,
+                    expected=revision,
+                    check_version=not draft_mode,
+                )
             except ProjectNotFound as error:
                 self.send_json(404, {"error": str(error)})
                 return
             except ConversationChanged as error:
                 self.send_json(409, {"error": str(error)})
                 return
-            self.send_json(200, {"project_id": project_id, "session_id": session_id, "type": "question", "question": response["question"]})
+            if response["type"] == "question":
+                self.send_json(200, {"project_id": project_id, "session_id": session_id, "type": "question", "question": reply_text})
+            else:
+                self.send_json(200, {"project_id": project_id, "session_id": session_id, "type": "reply", "reply": reply_text})
             return
+        composer = ScoreComposer(local_client)
+        executed_operations: list[dict] = []
         try:
             operations = response.get("operations", [])
             if len(operations) > MAX_OPERATIONS:
@@ -347,10 +780,15 @@ class Handler(BaseHTTPRequestHandler):
             if response["type"] == "generate":
                 plan_data = response["plan"]
                 validate_plan(plan_data)
-                score_data = asdict(arrange(_plan_from_dict(plan_data), response["seed_melody"]))
+                plan_obj = _plan_from_dict(plan_data)
+                score_data = composer.generate(
+                    plan_obj,
+                    response.get("seed_melody"),
+                    response.get("generation_options"),
+                )
                 operations = []
-            elif current:
-                plan_data, score_data = current["plan"], current["score"]
+            elif base_current:
+                plan_data, score_data = base_current["plan"], base_current["score"]
             else:
                 plan_data = {"tempo": 90, "key": "C", "mode": "major", "meter": [4, 4], "bars": 8, "style": "pop", "tracks": ["piano", "bass", "melody", "drums"], "warnings": []}
                 # Apply the initial plan before generating its notes.
@@ -360,19 +798,66 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     initial_count += 1
                 plan_data, _ = apply_edits(plan_data, {}, operations[:initial_count])
-                score_data = asdict(arrange(_plan_from_dict(plan_data)))
+                score_data = composer.generate(_plan_from_dict(plan_data))
                 operations = operations[initial_count:]
-            plan_data, score_data = apply_edits(plan_data, score_data, operations)
+            executed_operations = list(operations)
+            plan_data, score_data = apply_edits(
+                plan_data,
+                score_data,
+                operations,
+                composer=composer,
+                timeline_range=planner_current.get("timeline_range") if planner_current else None,
+                voice_banks=voice_banks_list,
+            )
+            if composer.fallback_warnings:
+                existing_warnings = list(plan_data.get("warnings", []))
+                for warning in composer.fallback_warnings:
+                    if warning not in existing_warnings:
+                        existing_warnings.append(warning)
+                plan_data = {**plan_data, "warnings": existing_warnings}
             validate_score(plan_data, score_data)
             plan = _plan_from_dict(plan_data)
             score = _score_from_dict(score_data)
             midi = encode_midi(plan, score)
+        except LocalMidiError as error:
+            self.send_json(local_midi_status(error), {"error": str(error)})
+            return
         except (EditError, ValueError, KeyError, TypeError) as error:
             self.send_json(422, {"error": f"模型生成结果未通过校验：{error}"})
             return
+        meta = composer.metadata(executed_operations, custom_summary=response.get("summary"))
+        if not commit:
+            try:
+                self.server.store.save_draft_turn(
+                    project_id,
+                    text,
+                    {"applied": True, "plan": plan_data, **meta},
+                    session_id=session_id,
+                    expected=revision,
+                )
+            except ProjectNotFound as error:
+                self.send_json(404, {"error": str(error)})
+                return
+            except ConversationChanged as error:
+                self.send_json(409, {"error": str(error)})
+                return
+            self.send_json(200, {
+                "project_id": project_id, "session_id": session_id,
+                "type": response["type"], "committed": False,
+                "plan": plan_data, "score": score_data, **meta,
+            })
+            return
         try:
-            version = self.server.store.save_version(project_id, text, plan_data, score_data, midi,
-                                                     session_id=session_id, expected=revision)
+            version = self.server.store.save_version(
+                project_id,
+                text,
+                plan_data,
+                score_data,
+                midi,
+                session_id=session_id,
+                expected=revision,
+                reply_meta=meta,
+            )
         except ProjectNotFound as error:
             self.send_json(404, {"error": str(error)})
             return
@@ -381,13 +866,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(201, {
             "project_id": project_id, "session_id": session_id, "version": version,
-            "type": response["type"],
+            "type": response["type"], "committed": True, **meta,
         })
 
     def do_PUT(self) -> None:
         path = urlsplit(self.path).path
         if path == "/api/settings/remote-model":
             self.update_remote_model()
+            return
+        if path == "/api/settings/local-midi":
+            self.update_local_midi()
+            return
+        if path == "/api/settings/instruments":
+            self.update_instrument_preferences()
             return
         parts = path.split("/")
         if len(parts) == 6 and parts[1:3] == ["api", "projects"] and parts[4] == "sessions":
@@ -423,6 +914,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parts = urlsplit(self.path).path.split("/")
+        if len(parts) == 4 and parts[1:3] == ["api", "voices"] and parts[3]:
+            if not self.server.voices.delete(parts[3]):
+                self.send_json(404, {"error": "找不到此人声音源。"})
+                return
+            self.send_json(200, {"deleted": True})
+            return
         if len(parts) != 4 or parts[1:3] != ["api", "projects"] or not parts[3]:
             self.send_json(404, {"error": "删除接口不存在。"})
             return
@@ -468,6 +965,166 @@ class Handler(BaseHTTPRequestHandler):
     def send_remote_model(self, planner: RemotePlanner) -> None:
         self.send_json(200, {**planner.public_config(), "max_tokens_locked": self.server.max_tokens_locked}, no_store=True)
 
+    def update_local_midi(self) -> None:
+        payload = self.read_json()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "本地 MIDI-GPT 配置必须是 JSON 对象。"})
+            return
+        try:
+            client = self.server.update_local_midi(payload)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        except sqlite3.Error:
+            self.send_json(500, {"error": "无法保存本地 MIDI-GPT 配置。"})
+            return
+        self.send_json(200, client.config(), no_store=True)
+
+    def update_instrument_preferences(self) -> None:
+        payload = self.read_json()
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "乐器偏好设置必须是 JSON 对象。"})
+            return
+        try:
+            prefs = self.server.update_instrument_preferences(payload)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        except sqlite3.Error:
+            self.send_json(500, {"error": "无法保存乐器偏好设置。"})
+            return
+        self.send_json(200, {"preferences": prefs}, no_store=True)
+
+    def infill_project(self, project_id: str) -> None:
+        if self.server.store.get(project_id) is None:
+            self.send_json(404, {"error": "项目不存在。"})
+            return
+        payload = self.read_json(MAX_MANUAL_REQUEST_BYTES)
+        if payload is None:
+            return
+        if not isinstance(payload, dict):
+            self.send_json(400, {"error": "选区重绘数据无效。"})
+            return
+        has_draft = "draft" in payload
+        commit = payload.get("commit", not has_draft)
+        if type(commit) is not bool:
+            self.send_json(400, {"error": "commit 参数必须是布尔值。"})
+            return
+
+        expected_version = payload.get("expected_version")
+        if has_draft:
+            raw_draft = payload["draft"]
+            if not isinstance(raw_draft, dict) or not isinstance(raw_draft.get("plan"), dict) or not isinstance(raw_draft.get("score"), dict):
+                self.send_json(400, {"error": "选区重绘草稿数据无效。"})
+                return
+            try:
+                validate_plan(raw_draft["plan"], editable=True)
+                validate_score(raw_draft["plan"], raw_draft["score"])
+            except (EditError, ValueError, KeyError, TypeError) as error:
+                self.send_json(422, {"error": f"选区重绘草稿未通过校验：{error}"})
+                return
+            plan_data = raw_draft["plan"]
+            score_data = raw_draft["score"]
+            if commit and (type(expected_version) is not int or expected_version < 0):
+                self.send_json(400, {"error": "局部重绘保存时必须提供当前乐谱版本号。"})
+                return
+        else:
+            if commit and (type(expected_version) is not int or expected_version < 1):
+                self.send_json(400, {"error": "局部重绘必须提供当前乐谱版本号。"})
+                return
+            detail = self.server.store.detail(project_id)
+            if detail is None:
+                self.send_json(404, {"error": "项目不存在。"})
+                return
+            latest = detail.get("latest_version")
+            if not latest:
+                self.send_json(422, {"error": "项目尚未生成乐谱，无法局部重绘。"})
+                return
+            latest_no = latest["version_no"]
+            if commit and latest_no != expected_version:
+                self.send_json(409, {"error": f"乐谱已更新至版本 {latest_no}，当前草稿未保存。", "latest_version": latest_no})
+                return
+            plan_data = latest["plan"]
+            score_data = latest["score"]
+
+        allow_vocal_overwrite = payload.get("allow_vocal_overwrite", False)
+        if type(allow_vocal_overwrite) is not bool:
+            self.send_json(422, {"error": "allow_vocal_overwrite 必须是布尔值。"})
+            return
+        raw_options = payload.get("options", {})
+        if not isinstance(raw_options, dict):
+            self.send_json(422, {"error": "重绘参数格式无效。"})
+            return
+        try:
+            options = validate_generation_options(raw_options, allowed_keys={"density", "temperature", "seed"})
+            new_score, (b1, b2) = self.server.local_midi.infill_score(
+                plan_data,
+                score_data,
+                timeline_range=payload.get("timeline_range"),
+                target_tracks=payload.get("target_tracks"),
+                allow_vocal_overwrite=allow_vocal_overwrite,
+                options=options,
+            )
+            validate_plan(plan_data, editable=True)
+            validate_score(plan_data, new_score)
+            plan = _plan_from_dict(plan_data)
+            score = _score_from_dict(new_score)
+            midi = encode_midi(plan, score)
+        except LocalMidiError as error:
+            self.send_json(local_midi_status(error), {"error": str(error)})
+            return
+        except (EditError, ValueError, KeyError, TypeError) as error:
+            self.send_json(422, {"error": f"局部重绘结果未通过校验：{error}"})
+            return
+
+        target_tracks = payload["target_tracks"]
+        if not commit:
+            self.send_json(
+                200,
+                {
+                    "project_id": project_id,
+                    "type": "infill",
+                    "committed": False,
+                    "plan": plan_data,
+                    "score": new_score,
+                    "bars": [b1, b2],
+                    "tracks": target_tracks,
+                },
+            )
+            return
+        bar_label = f"第 {b1} 小节" if b1 == b2 else f"第 {b1}–{b2} 小节"
+        request_label = f"局部重绘{bar_label}（{'、'.join(target_tracks)}）"
+        try:
+            version = self.server.store.save_version(
+                project_id,
+                request_label,
+                plan_data,
+                new_score,
+                midi,
+                expected_version=expected_version,
+            )
+        except ProjectNotFound as error:
+            self.send_json(404, {"error": str(error)})
+            return
+        except ScoreVersionChanged as error:
+            self.send_json(409, {"error": str(error), "latest_version": error.latest_version})
+            return
+        self.send_json(
+            201,
+            {
+                "project_id": project_id,
+                "version": version,
+                "type": "infill",
+                "committed": True,
+                "bars": [b1, b2],
+                "tracks": target_tracks,
+            },
+        )
+
     def rhyme_unavailable(self) -> None:
         self.send_json(503, {"error": "韵书暂不可用，请运行 scripts/fetch_xinyun.py 导入或重建数据。"})
 
@@ -497,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
     def import_voice(self, query: str) -> None:
         content_type = self.headers.get_content_type()
         if content_type not in ("application/zip", "application/x-musiccraft-voice-folder"):
-            self.send_json(415, {"error": "请选择 UTAU 音源文件夹或 ZIP。"})
+            self.send_json(415, {"error": "请选择 DiffSinger 声库文件夹或 ZIP。"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -562,6 +1219,74 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "请求必须是有效的 UTF-8 JSON。"}); return None
 
 
+def _build_assistant_context(
+    current: dict | None,
+    *,
+    active_track: str | None = None,
+    voice_banks: list[dict] | None = None,
+    rhyme_book: RhymeBook | None = None,
+) -> dict:
+    ctx: dict = {}
+    tracks = (current or {}).get("score", {}).get("tracks", []) if isinstance(current, dict) else []
+    if active_track and any(t.get("role") == active_track for t in tracks):
+        ctx["active_track"] = active_track
+    if voice_banks:
+        ctx["voice_banks"] = [
+            {
+                "id": bank["id"],
+                "name": bank["name"],
+                "engine": "diffsinger",
+                "languages": bank.get("languages") or [],
+            }
+            for bank in voice_banks
+        ]
+    if tracks and isinstance(current, dict):
+        plan = current.get("plan") or {}
+        score = current.get("score") or {}
+        tempo = plan.get("tempo", 120)
+        ppq = score.get("ppq", 480)
+        vocal_summaries = []
+        if rhyme_book is None:
+            candidate = data_dir() / "xinyun.sqlite3"
+            rhyme_book = RhymeBook(candidate) if candidate.is_file() else None
+        elif not rhyme_book.path.is_file():
+            rhyme_book = None
+        for track in tracks:
+            if (track.get("instrument") or track.get("role")) != "vocal":
+                continue
+            notes = track.get("notes") or []
+            pitches = [n["pitch"] for n in notes if isinstance(n.get("pitch"), int)]
+            try:
+                analysis = analyze_vocal_lyrics(notes, tempo=tempo, ppq=ppq, rhyme_book=rhyme_book)
+            except sqlite3.Error:
+                analysis = analyze_vocal_lyrics(notes, tempo=tempo, ppq=ppq, rhyme_book=None)
+            phrases_summary = []
+            for p in analysis.get("phrases", []):
+                text_str = "".join((s["lyric"] or "_") for s in p["slots"])
+                entry = {
+                    "phrase": p["index"] + 1,
+                    "slots": p["slot_count"],
+                    "text": text_str,
+                }
+                if p.get("rhyme_info"):
+                    entry["rhyme"] = p["rhyme_info"].get("rhyme_names", [])
+                if p.get("tone_warning"):
+                    entry["tone_warning"] = p["tone_warning"]
+                phrases_summary.append(entry)
+            vocal_summaries.append({
+                "role": track.get("role"),
+                "name": track.get("name"),
+                "voice_engine": track.get("voice_engine"),
+                "voice_bank": track.get("voice_bank"),
+                "pitch_range": [min(pitches), max(pitches)] if pitches else None,
+                "common_rhyme_ids": analysis.get("common_rhyme_ids", []),
+                "phrases": phrases_summary,
+            })
+        if vocal_summaries:
+            ctx["vocal_analysis"] = vocal_summaries
+    return ctx
+
+
 def _plan_from_dict(value: dict) -> MusicPlan:
     return MusicPlan(value["tempo"], value["key"], value["mode"], tuple(value["meter"]), value["bars"], value["style"], tuple(value["tracks"]), tuple(value.get("warnings", [])))
 
@@ -573,7 +1298,9 @@ def _score_from_dict(value: dict) -> MusicScore:
             Note(note.get("id", f"{track['role']}-{index + 1}"), note["pitch"], note["tick"], note["duration"], note["velocity"], note.get("vocal"))
             for index, note in enumerate(track["notes"])
         ], instrument=track.get("instrument"), muted=track.get("muted", False),
-            voice_bank=track.get("voice_bank"), root_pitch=track.get("root_pitch", 60)) for track in value["tracks"]
+            voice_bank=track.get("voice_bank"), root_pitch=track.get("root_pitch", 60),
+            volume=track.get("volume", 100) if type(track.get("volume")) is int else 100,
+            pan=track.get("pan", 0) if type(track.get("pan")) is int else 0) for track in value["tracks"]
     ])
 
 
@@ -581,19 +1308,80 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="运行 musicCraft 本地 MIDI 工作台")
     parser.add_argument("--host", choices=("127.0.0.1", "localhost"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--with-midi-worker",
+        action=argparse.BooleanOptionalAction,
+        default=parse_bool_env("MUSICCRAFT_WITH_MIDI_WORKER", True),
+        help="随主服务一起启动本地 MIDI-GPT 侧车（默认开启，可用 --no-midi-worker 关闭）",
+    )
+    parser.add_argument("--midi-worker-port", type=int, default=None, help="本地 MIDI-GPT 侧车端口（默认 8010）")
+    parser.add_argument("--midi-worker-model", default="prism_medium", help="本地 MIDI-GPT 侧车模型名称")
+    parser.add_argument("--midi-worker-device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--midi-worker-idle-unload", type=float, default=300.0)
+    parser.add_argument(
+        "--with-voice-worker",
+        action=argparse.BooleanOptionalAction,
+        default=parse_bool_env("MUSICCRAFT_WITH_VOICE_WORKER", True),
+        help="随主服务一起启动本地 DiffSinger AI 人声侧车（默认开启，可用 --no-with-voice-worker 关闭）",
+    )
+    parser.add_argument("--voice-worker-port", type=int, default=None, help="本地 AI 人声侧车端口（默认 8767）")
+    parser.add_argument("--voice-worker-device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--voice-worker-idle-unload", type=float, default=90.0)
     args = parser.parse_args()
+    if args.midi_worker_port is not None and not 1 <= args.midi_worker_port <= 65535:
+        parser.error("--midi-worker-port 必须是 1–65535 的整数。")
+    if args.voice_worker_port is not None and not 1 <= args.voice_worker_port <= 65535:
+        parser.error("--voice-worker-port 必须是 1–65535 的整数。")
+
     store = ProjectStore()
     try:
         try:
             planner = _load_planner(store)
         except ValueError as error:
             parser.error(str(error))
-        with WorkbenchServer(("127.0.0.1", args.port), planner, store) as server:
-            print(f"musicCraft: http://{args.host}:{server.server_port}（远程模型）", flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+        local_midi = _load_local_midi(store)
+        if args.midi_worker_port is not None:
+            local_midi = LocalMidiClient(**{**local_midi.config(), "base_url": f"http://127.0.0.1:{args.midi_worker_port}"})
+
+        worker_messages = {
+            "started": f"midi_worker: {local_midi.base_url}（已随主服务启动）",
+            "reused": f"midi_worker: {local_midi.base_url}（检测到已在运行，直接复用）",
+            "starting": f"midi_worker: {local_midi.base_url}（正在后台启动）",
+            "missing": "midi_worker: 未检测到 .midigpt-venv，跳过自动启动（可使用 --no-midi-worker 关闭）",
+            "failed": "midi_worker: 自动启动失败，主服务将继续运行并按配置回退至规则编曲",
+            "disabled": "midi_worker: 已关闭自动启动（--no-midi-worker）",
+        }
+        voice_worker_url = os.getenv("MUSICCRAFT_VOICE_WORKER_URL", DEFAULT_VOICE_WORKER_URL)
+        if args.voice_worker_port is not None:
+            voice_worker_url = f"http://127.0.0.1:{args.voice_worker_port}"
+        voice_messages = {
+            "started": f"voice_worker: {voice_worker_url}（已随主服务启动）",
+            "reused": f"voice_worker: {voice_worker_url}（检测到已在运行，直接复用）",
+            "starting": f"voice_worker: {voice_worker_url}（正在后台启动）",
+            "missing": "voice_worker: 未检测到 .voice-venv，跳过自动启动（可使用 --no-with-voice-worker 关闭）",
+            "failed": "voice_worker: 自动启动失败，主服务将继续运行（人声将使用实时预览引擎）",
+            "disabled": "voice_worker: 已关闭自动启动（--no-with-voice-worker）",
+        }
+        with MidiWorkerManager(
+            enabled=args.with_midi_worker,
+            base_url=local_midi.base_url,
+            model=args.midi_worker_model,
+            device=args.midi_worker_device,
+            idle_unload_seconds=max(0.0, args.midi_worker_idle_unload),
+        ) as worker, VoiceWorkerManager(
+            enabled=args.with_voice_worker,
+            base_url=voice_worker_url,
+            device=args.voice_worker_device,
+            idle_unload_seconds=max(0.0, args.voice_worker_idle_unload),
+        ) as voice_worker:
+            print(worker_messages.get(worker.status, f"midi_worker: {worker.status}"), flush=True)
+            print(voice_messages.get(voice_worker.status, f"voice_worker: {voice_worker.status}"), flush=True)
+            with WorkbenchServer(("127.0.0.1", args.port), planner, store, local_midi=local_midi, voice_worker=voice_worker) as server:
+                print(f"musicCraft: http://{args.host}:{server.server_port}（远程模型）", flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
     finally:
         store.close()
 
@@ -625,3 +1413,13 @@ def _load_planner(store: ProjectStore) -> RemotePlanner:
         return RemotePlanner.from_env(max_tokens=max_tokens)
     except ValueError:
         return RemotePlanner.empty(max_tokens=max_tokens)
+
+
+def _load_local_midi(store: ProjectStore) -> LocalMidiClient:
+    saved = store.setting(LOCAL_MIDI_SETTING)
+    if saved:
+        try:
+            return LocalMidiClient.from_config(json.loads(saved))
+        except (ValueError, RecursionError):
+            pass
+    return LocalMidiClient.default()
